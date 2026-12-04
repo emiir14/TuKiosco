@@ -181,19 +181,22 @@ const SCHEMA_STATEMENTS = [
 
 const bootstrappedDbs = new WeakSet<object>();
 
-export async function ensureDbReady(db: D1Database): Promise<void> {
+async function ensureDbReady(db: D1Database): Promise<void> {
   if (bootstrappedDbs.has(db)) return;
 
+  let existingDemo: { id: string } | null = null;
   try {
-    await db.prepare('SELECT 1 FROM tenants LIMIT 1').first();
+    existingDemo = await db
+      .prepare('SELECT id FROM tenants WHERE id = ?')
+      .bind(DEMO_TENANT_ID)
+      .first<{ id: string }>();
   } catch {
     await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+    existingDemo = await db
+      .prepare('SELECT id FROM tenants WHERE id = ?')
+      .bind(DEMO_TENANT_ID)
+      .first<{ id: string }>();
   }
-
-  const existingDemo = await db
-    .prepare('SELECT id FROM tenants WHERE id = ?')
-    .bind(DEMO_TENANT_ID)
-    .first<{ id: string }>();
 
   if (!existingDemo) {
     await seedDemoIntoDb(db);
@@ -556,16 +559,79 @@ export async function getTenantById(
   return row ? mapTenantRow(row) : undefined;
 }
 
-export async function getTenantByWebhookToken(
+export async function getActiveAuthContext(
   db: D1Database,
-  token: string
-): Promise<StoredTenant | undefined> {
+  profileId: string,
+  tenantId: string
+): Promise<{ profile: StoredProfile; tenant: StoredTenant } | null> {
   await ensureDbReady(db);
   const row = await db
-    .prepare('SELECT * FROM tenants WHERE webhook_token = ?')
-    .bind(token)
+    .prepare(
+      `SELECT
+        p.id AS p_id,
+        p.tenant_id AS p_tenant_id,
+        p.full_name AS p_full_name,
+        p.email AS p_email,
+        p.password_hash AS p_password_hash,
+        p.role AS p_role,
+        p.active AS p_active,
+        p.whatsapp_phone AS p_whatsapp_phone,
+        p.shift_start AS p_shift_start,
+        p.shift_end AS p_shift_end,
+        p.created_at AS p_created_at,
+        t.id AS t_id,
+        t.name AS t_name,
+        t.owner_email AS t_owner_email,
+        t.whatsapp_phone AS t_whatsapp_phone,
+        t.webhook_token AS t_webhook_token,
+        t.is_demo AS t_is_demo,
+        t.subscription_status AS t_subscription_status,
+        t.paused_at AS t_paused_at,
+        t.referral_code AS t_referral_code,
+        t.referred_by_tenant_id AS t_referred_by_tenant_id,
+        t.referral_bonus_months AS t_referral_bonus_months,
+        t.whatsapp_activated AS t_whatsapp_activated,
+        t.created_at AS t_created_at
+      FROM profiles p
+      INNER JOIN tenants t ON t.id = p.tenant_id
+      WHERE p.id = ? AND p.tenant_id = ? AND p.active = 1
+      LIMIT 1`
+    )
+    .bind(profileId, tenantId)
     .first<Record<string, unknown>>();
-  return row ? mapTenantRow(row) : undefined;
+
+  if (!row) return null;
+
+  return {
+    profile: mapProfileRow({
+      id: row.p_id,
+      tenant_id: row.p_tenant_id,
+      full_name: row.p_full_name,
+      email: row.p_email,
+      password_hash: row.p_password_hash,
+      role: row.p_role,
+      active: row.p_active,
+      whatsapp_phone: row.p_whatsapp_phone,
+      shift_start: row.p_shift_start,
+      shift_end: row.p_shift_end,
+      created_at: row.p_created_at,
+    }),
+    tenant: mapTenantRow({
+      id: row.t_id,
+      name: row.t_name,
+      owner_email: row.t_owner_email,
+      whatsapp_phone: row.t_whatsapp_phone,
+      webhook_token: row.t_webhook_token,
+      is_demo: row.t_is_demo,
+      subscription_status: row.t_subscription_status,
+      paused_at: row.t_paused_at,
+      referral_code: row.t_referral_code,
+      referred_by_tenant_id: row.t_referred_by_tenant_id,
+      referral_bonus_months: row.t_referral_bonus_months,
+      whatsapp_activated: row.t_whatsapp_activated,
+      created_at: row.t_created_at,
+    }),
+  };
 }
 
 export async function getProfileById(
@@ -618,7 +684,7 @@ async function getTenantByReferralCode(
   return row ? mapTenantRow(row) : undefined;
 }
 
-export async function isWhatsappPhoneTaken(
+async function isWhatsappPhoneTaken(
   db: D1Database,
   phone: string,
   excludeProfileId?: string,
@@ -650,16 +716,52 @@ export async function isWhatsappPhoneTaken(
 export async function resolveWhatsappSenderForWebhook(
   db: D1Database,
   fromPhone?: string,
-  tokenHeader?: string
+  tokenHeader?: string,
+  allowUnscopedPhoneLookup: boolean = true
 ): Promise<{
   tenant: StoredTenant;
   profile: TenantProfile;
   matchedBy: 'profile_phone' | 'tenant_phone' | 'webhook_token';
 } | null> {
   await ensureDbReady(db);
+  const cleanToken = (tokenHeader || '').trim();
+  if (!allowUnscopedPhoneLookup && !cleanToken) {
+    return null;
+  }
+
+  if (cleanToken) {
+    const tokenRow = await db
+      .prepare('SELECT * FROM tenants WHERE webhook_token = ? LIMIT 1')
+      .bind(cleanToken)
+      .first<Record<string, unknown>>();
+    if (tokenRow) {
+      const tokenTenant = mapTenantRow(tokenRow);
+      const profilesRes = await db
+        .prepare('SELECT * FROM profiles WHERE tenant_id = ? AND active = 1')
+        .bind(tokenTenant.id)
+        .all<Record<string, unknown>>();
+      const scopedProfiles = (profilesRes.results || []).map(mapProfileRow);
+      const resolved = resolveWhatsappSender({
+        fromPhone,
+        tokenTenant,
+        tenants: [tokenTenant],
+        profiles: scopedProfiles,
+      });
+      if (!resolved) return null;
+      return {
+        tenant: resolved.tenant,
+        profile: sanitizeProfile(resolved.profile),
+        matchedBy: resolved.matchedBy,
+      };
+    }
+    if (!allowUnscopedPhoneLookup) {
+      return null;
+    }
+  }
+
   const [tenantsRes, profilesRes] = await db.batch([
     db.prepare('SELECT * FROM tenants'),
-    db.prepare('SELECT * FROM profiles'),
+    db.prepare('SELECT * FROM profiles WHERE active = 1'),
   ]);
   const tenants = ((tenantsRes.results || []) as Array<Record<string, unknown>>).map(
     mapTenantRow
@@ -667,13 +769,10 @@ export async function resolveWhatsappSenderForWebhook(
   const profiles = ((profilesRes.results || []) as Array<Record<string, unknown>>).map(
     mapProfileRow
   );
-  const tokenTenant = tokenHeader
-    ? tenants.find((t) => t.webhookToken === tokenHeader)
-    : undefined;
 
   const resolved = resolveWhatsappSender({
     fromPhone,
-    tokenTenant,
+    tokenTenant: undefined,
     tenants,
     profiles,
   });
@@ -1304,16 +1403,42 @@ export async function insertSalesItems(
     );
   }
 
-  await db.batch(stmts);
-
   for (const item of created) {
     const draft = formatSaleNotification(item);
-    await createNotification(db, {
-      tenantId: input.tenantId,
-      ...draft,
-    });
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO notifications (
+            id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `notif_${crypto.randomUUID().slice(0, 10)}`,
+          input.tenantId,
+          draft.title,
+          draft.body,
+          draft.category,
+          0,
+          draft.targetTab,
+          draft.amountLabel || null,
+          nowIso
+        )
+    );
   }
 
+  if (created.length > 0) {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM notifications WHERE tenant_id = ? AND id NOT IN (
+            SELECT id FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100
+          )`
+        )
+        .bind(input.tenantId, input.tenantId)
+    );
+  }
+
+  await db.batch(stmts);
   return created;
 }
 
@@ -2015,16 +2140,64 @@ export async function getTopProductNamesForTenant(
 
 export async function getSyncSnapshot(
   db: D1Database,
-  tenantId: string
+  tenantId: string,
+  clientVersion?: string
 ): Promise<{
-  tenant: StoredTenant | undefined;
-  sales: SaleItem[];
-  notifications: AppNotification[];
+  unchanged: boolean;
+  version: string;
+  tenant?: StoredTenant;
+  sales?: SaleItem[];
+  notifications?: AppNotification[];
 }> {
-  const [tenant, sales, notifications] = await Promise.all([
-    getTenantById(db, tenantId),
-    listSalesForTenant(db, tenantId),
-    listNotificationsForTenant(db, tenantId),
+  await ensureDbReady(db);
+  const [tenantRow, salesMeta, notifMeta] = await db.batch([
+    db.prepare('SELECT * FROM tenants WHERE id = ?').bind(tenantId),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_u FROM sales_items WHERE tenant_id = ?`
+      )
+      .bind(tenantId),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(read), 0) AS read_sum, COALESCE(MAX(created_at), '') AS max_c FROM notifications WHERE tenant_id = ?`
+      )
+      .bind(tenantId),
   ]);
-  return { tenant, sales, notifications };
+
+  const rawTenant = (tenantRow.results || [])[0] as Record<string, unknown> | undefined;
+  if (!rawTenant) {
+    return { unchanged: false, version: '' };
+  }
+  const tenant = mapTenantRow(rawTenant);
+  const sRow = ((salesMeta.results || [])[0] || {}) as Record<string, unknown>;
+  const nRow = ((notifMeta.results || [])[0] || {}) as Record<string, unknown>;
+
+  const version = [
+    tenant.subscriptionStatus,
+    tenant.whatsappActivated ? 1 : 0,
+    tenant.referralBonusMonths,
+    tenant.whatsappPhone,
+    Number(sRow.cnt || 0),
+    String(sRow.max_u || ''),
+    Number(nRow.cnt || 0),
+    Number(nRow.read_sum || 0),
+    String(nRow.max_c || ''),
+  ].join('|');
+
+  if (clientVersion && clientVersion === version) {
+    return { unchanged: true, version };
+  }
+
+  const [salesRes, notifsRes] = await db.batch([
+    db.prepare('SELECT * FROM sales_items WHERE tenant_id = ? ORDER BY created_at DESC').bind(tenantId),
+    db.prepare('SELECT * FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(tenantId),
+  ]);
+
+  return {
+    unchanged: false,
+    version,
+    tenant,
+    sales: ((salesRes.results || []) as Array<Record<string, unknown>>).map(mapSaleRow),
+    notifications: ((notifsRes.results || []) as Array<Record<string, unknown>>).map(mapNotificationRow),
+  };
 }

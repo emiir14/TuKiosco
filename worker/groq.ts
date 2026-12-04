@@ -18,7 +18,7 @@ import type {
 import { base64ToBytes } from './crypto';
 
 const GROQ_BASE = 'https://api.groq.com/openai/v1';
-export const GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
+const GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 // Groq Whisper large-v3-turbo pricing: $0.04 per audio hour with a 10-second minimum billed duration per request
 const GROQ_WHISPER_USD_PER_HOUR = 0.04;
 export const GROQ_WHISPER_MIN_BILLED_SECONDS = 10;

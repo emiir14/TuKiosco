@@ -31,61 +31,8 @@ export const THEMES: ThemeOption[] = [
   { value: 'whatsapp', name: 'WhatsApp', swatch: '#25d366' },
 ];
 
-export type FontScaleId = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
-
-export interface FontScaleOption {
-  id: FontScaleId;
-  label: string;
-  pctLabel: string;
-  rootPx: number;
-}
-
-export const DEFAULT_FONT_SCALE: FontScaleId = 'md';
-
-export const FONT_SCALE_OPTIONS: FontScaleOption[] = [
-  { id: 'xs', label: 'Chica', pctLabel: '88%', rootPx: 14 },
-  { id: 'sm', label: 'Compacta', pctLabel: '94%', rootPx: 15 },
-  { id: 'md', label: 'Normal', pctLabel: '100%', rootPx: 16 },
-  { id: 'lg', label: 'Grande', pctLabel: '112%', rootPx: 18 },
-  { id: 'xl', label: 'Extra grande', pctLabel: '125%', rootPx: 20 },
-];
-
 const THEME_STORAGE_KEY = 'kioscovoz_theme';
 const MODE_STORAGE_KEY = 'kioscovoz_dark_mode';
-const FONT_SCALE_STORAGE_KEY = 'tukiosco_font_scale';
-
-export function isValidFontScaleId(val: string | null | undefined): val is FontScaleId {
-  return FONT_SCALE_OPTIONS.some((o) => o.id === val);
-}
-
-export function getStoredFontScale(): FontScaleId {
-  if (typeof window === 'undefined') return DEFAULT_FONT_SCALE;
-  try {
-    const raw = window.localStorage.getItem(FONT_SCALE_STORAGE_KEY);
-    return isValidFontScaleId(raw) ? raw : DEFAULT_FONT_SCALE;
-  } catch {
-    return DEFAULT_FONT_SCALE;
-  }
-}
-
-export function setStoredFontScale(scale: FontScaleId): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(FONT_SCALE_STORAGE_KEY, scale);
-  } catch {
-    // ignore
-  }
-}
-
-export function applyFontScaleToDocument(scale: FontScaleId): void {
-  if (typeof document === 'undefined') return;
-  const option =
-    FONT_SCALE_OPTIONS.find((o) => o.id === scale) ||
-    FONT_SCALE_OPTIONS.find((o) => o.id === DEFAULT_FONT_SCALE)!;
-  const root = document.documentElement;
-  root.style.fontSize = `${option.rootPx}px`;
-  root.setAttribute('data-font-scale', option.id);
-}
 
 export function isValidThemeId(val: string | null | undefined): val is ThemeId {
   return THEMES.some((t) => t.value === val);

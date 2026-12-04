@@ -24,9 +24,9 @@ import {
   ensureDemoDatesFresh,
   exportOrDeleteCustomerData,
   findProfileByEmail,
+  getActiveAuthContext,
   getFullTenantExportData,
   getKioscoVoiceConfig,
-  getProfileById,
   getProfilesForTenant,
   getReferralsSummary,
   getSaleById,
@@ -51,6 +51,8 @@ import {
   updateProfileByOwner,
   updateSaleItem,
   updateTenantSubscription,
+  type StoredProfile,
+  type StoredTenant,
 } from './d1Store';
 import {
   extractStructuredOperations,
@@ -72,13 +74,53 @@ import {
   canEditSaleItem,
   isTenantSubscriptionPaused,
 } from '../src/lib/permissions';
-import type { ParsedSaleDraft, SaleSource, SubscriptionStatus, UserRole } from '../src/types';
+import type {
+  ParsedSaleDraft,
+  PaymentMethod,
+  ProductCategory,
+  SaleEntryType,
+  SaleSource,
+  SubscriptionStatus,
+  UserRole,
+} from '../src/types';
 
 type AppVariables = {
   auth: TokenPayload;
+  authProfile: StoredProfile;
+  authTenant: StoredTenant;
 };
 
 type AppContext = Context<{ Bindings: WorkerEnv; Variables: AppVariables }>;
+
+const VALID_CATEGORIES = new Set<ProductCategory>([
+  'Bebidas',
+  'Golosinas',
+  'Cigarrillos',
+  'Snacks',
+  'Almacén',
+  'Varios',
+]);
+
+const VALID_PAYMENTS = new Set<PaymentMethod>([
+  'Efectivo',
+  'Mercado Pago',
+  'Transferencia',
+  'Tarjeta',
+  'Fiado',
+]);
+
+const VALID_ENTRY_TYPES = new Set<SaleEntryType>([
+  'sale',
+  'expense',
+  'envase_cliente',
+  'cobro_fiado',
+  'devolucion_envases',
+  'compra',
+]);
+
+function clampText(value: unknown, maxLen: number): string {
+  return String(value ?? '').trim().slice(0, maxLen);
+}
 
 const LLM_TXT_FALLBACK = `# TuKiosco
 
@@ -129,9 +171,8 @@ async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
 
 async function requireAuth(c: AppContext, next: Next): Promise<Response | void> {
   const header = c.req.header('authorization');
-  const queryToken = c.req.query('token');
   const rawToken =
-    header && header.startsWith('Bearer ') ? header.slice(7).trim() : queryToken;
+    header && header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 
   if (!rawToken) {
     return c.json({ error: 'Sesión no iniciada' }, 401);
@@ -142,22 +183,23 @@ async function requireAuth(c: AppContext, next: Next): Promise<Response | void> 
     return c.json({ error: 'Sesión inválida o expirada' }, 401);
   }
 
-  const [profile, tenant] = await Promise.all([
-    getProfileById(c.env.DB, decoded.profileId),
-    getTenantById(c.env.DB, decoded.tenantId),
-  ]);
-
-  if (!profile || !tenant || !profile.active) {
+  const ctx = await getActiveAuthContext(c.env.DB, decoded.profileId, decoded.tenantId);
+  if (!ctx) {
     return c.json({ error: 'Perfil o kiosco inactivo' }, 401);
   }
 
   c.set('auth', decoded);
+  c.set('authProfile', ctx.profile);
+  c.set('authTenant', ctx.tenant);
   await next();
 }
 
 async function enforceSameOrigin(c: AppContext, next: Next): Promise<Response | void> {
   const origin = c.req.header('origin');
-  const host = c.req.header('host') || new URL(c.req.url).host;
+  const host =
+    c.req.header('x-forwarded-host') ||
+    c.req.header('host') ||
+    new URL(c.req.url).host;
   if (origin && host) {
     try {
       const originHost = new URL(origin).host;
@@ -171,10 +213,11 @@ async function enforceSameOrigin(c: AppContext, next: Next): Promise<Response | 
   await next();
 }
 
-app.use('/api/*', async (c, next) => {
+app.use('*', async (c, next) => {
   await next();
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.header('Permissions-Policy', 'camera=(), geolocation=(), microphone=(self)');
 });
 
 // --- ROBOTS / SITEMAP / LLM ---
@@ -264,27 +307,33 @@ app.get('/api/health', async (c) => {
 app.post('/api/auth/register', enforceSameOrigin, async (c) => {
   try {
     const body = await readJsonBody(c);
-    const { kioscoName, ownerName, email, password, whatsappPhone, referralCode } = body;
+    const kioscoName = clampText(body.kioscoName, 80);
+    const ownerName = clampText(body.ownerName, 80);
+    const email = clampText(body.email, 160);
+    const password = typeof body.password === 'string' ? body.password : '';
+    const whatsappPhone = clampText(body.whatsappPhone, 40);
+    const referralCode = body.referralCode ? clampText(body.referralCode, 32) : undefined;
+
     if (!kioscoName || !ownerName || !email || !password) {
       return c.json(
         { error: 'Completá nombre del kiosco, tu nombre, email y contraseña.' },
         400
       );
     }
-    if (String(password).length < 6) {
+    if (password.length < 6 || password.length > 128) {
       return c.json(
-        { error: 'La contraseña debe tener al menos 6 caracteres.' },
+        { error: 'La contraseña debe tener entre 6 y 128 caracteres.' },
         400
       );
     }
 
     const { tenant, profile } = await createTenantAndOwner(c.env.DB, {
-      kioscoName: String(kioscoName),
-      ownerName: String(ownerName),
-      email: String(email),
-      password: String(password),
-      whatsappPhone: String(whatsappPhone || ''),
-      referralCode: referralCode ? String(referralCode) : undefined,
+      kioscoName,
+      ownerName,
+      email,
+      password,
+      whatsappPhone,
+      referralCode,
     });
 
     const token = await signSessionToken(
@@ -307,13 +356,17 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
 
 app.post('/api/auth/login', enforceSameOrigin, async (c) => {
   const body = await readJsonBody(c);
-  const { email, password } = body;
+  const email = clampText(body.email, 160);
+  const password = typeof body.password === 'string' ? body.password : '';
   if (!email || !password) {
     return c.json({ error: 'Ingresá email y contraseña.' }, 400);
   }
+  if (password.length > 128) {
+    return c.json({ error: 'Email o contraseña incorrectos.' }, 401);
+  }
 
-  const stored = await findProfileByEmail(c.env.DB, String(email));
-  if (!stored || !(await verifyPassword(String(password), stored.passwordHash))) {
+  const stored = await findProfileByEmail(c.env.DB, email);
+  if (!stored || !(await verifyPassword(password, stored.passwordHash))) {
     return c.json({ error: 'Email o contraseña incorrectos.' }, 401);
   }
 
@@ -345,7 +398,7 @@ app.post('/api/auth/login', enforceSameOrigin, async (c) => {
   });
 });
 
-app.post('/api/auth/demo', async (c) => {
+app.post('/api/auth/demo', enforceSameOrigin, async (c) => {
   await ensureDemoDatesFresh(c.env.DB);
   const body = await readJsonBody(c);
   const requestedRole: UserRole =
@@ -353,47 +406,40 @@ app.post('/api/auth/demo', async (c) => {
   const profileId =
     requestedRole === 'operador' ? DEMO_OPERATOR_ID : DEMO_OWNER_ID;
 
-  const [stored, tenant] = await Promise.all([
-    getProfileById(c.env.DB, profileId),
-    getTenantById(c.env.DB, DEMO_TENANT_ID),
-  ]);
-  if (!stored || !tenant) {
+  const ctx = await getActiveAuthContext(c.env.DB, profileId, DEMO_TENANT_ID);
+  if (!ctx) {
     return c.json({ error: 'Demo no disponible.' }, 500);
   }
 
   const token = await signSessionToken(
     {
-      profileId: stored.id,
-      tenantId: tenant.id,
-      role: stored.role,
+      profileId: ctx.profile.id,
+      tenantId: ctx.tenant.id,
+      role: ctx.profile.role,
     },
     c.env.SESSION_SECRET
   );
 
   return c.json({
     token,
-    profile: sanitizeProfile(stored),
-    tenant,
+    profile: sanitizeProfile(ctx.profile),
+    tenant: ctx.tenant,
   });
 });
 
 app.get('/api/auth/me', requireAuth, async (c) => {
-  const auth = c.get('auth');
-  const [profile, tenant] = await Promise.all([
-    getProfileById(c.env.DB, auth.profileId),
-    getTenantById(c.env.DB, auth.tenantId),
-  ]);
-  if (!profile || !tenant) {
-    return c.json({ error: 'Sesión inválida.' }, 401);
-  }
-  return c.json({ profile: sanitizeProfile(profile), tenant });
+  return c.json({
+    profile: sanitizeProfile(c.get('authProfile')),
+    tenant: c.get('authTenant'),
+  });
 });
 
-// --- LIGHTWEIGHT POLLING SYNC (Cloudflare Workers Free Tier, stateless) ---
+// --- LIGHTWEIGHT VERSIONED POLLING SYNC (Cloudflare Workers Free Tier, stateless) ---
 app.get('/api/sync', requireAuth, async (c) => {
   const auth = c.get('auth');
-  const snapshot = await getSyncSnapshot(c.env.DB, auth.tenantId);
-  if (!snapshot.tenant) {
+  const clientVersion = c.req.query('v')?.trim() || undefined;
+  const snapshot = await getSyncSnapshot(c.env.DB, auth.tenantId, clientVersion);
+  if (!snapshot.unchanged && !snapshot.tenant) {
     return c.json({ error: 'Comercio no encontrado.' }, 404);
   }
   return c.json(snapshot);
@@ -440,23 +486,33 @@ app.post('/api/tenants/profiles', requireAuth, enforceSameOrigin, async (c) => {
     );
   }
   const body = await readJsonBody(c);
-  const { fullName, email, password, role, whatsappPhone, shiftStart, shiftEnd } = body;
+  const fullName = clampText(body.fullName, 80);
+  const email = clampText(body.email, 160);
+  const password = typeof body.password === 'string' ? body.password : '';
+  const role = body.role;
+  const whatsappPhone =
+    typeof body.whatsappPhone === 'string' ? clampText(body.whatsappPhone, 40) : undefined;
+  const shiftStart =
+    typeof body.shiftStart === 'string' ? clampText(body.shiftStart, 16) : undefined;
+  const shiftEnd =
+    typeof body.shiftEnd === 'string' ? clampText(body.shiftEnd, 16) : undefined;
+
   if (!fullName || !email || !password) {
     return c.json({ error: 'Completá nombre, email y contraseña.' }, 400);
   }
-  if (String(password).length < 6) {
-    return c.json({ error: 'La contraseña debe tener al menos 6 caracteres.' }, 400);
+  if (password.length < 6 || password.length > 128) {
+    return c.json({ error: 'La contraseña debe tener entre 6 y 128 caracteres.' }, 400);
   }
   try {
     const created = await createSubProfile(c.env.DB, {
       tenantId: auth.tenantId,
-      fullName: String(fullName),
-      email: String(email),
-      password: String(password),
+      fullName,
+      email,
+      password,
       role: role === 'owner' ? 'owner' : 'operador',
-      whatsappPhone: typeof whatsappPhone === 'string' ? whatsappPhone : undefined,
-      shiftStart: typeof shiftStart === 'string' ? shiftStart : undefined,
-      shiftEnd: typeof shiftEnd === 'string' ? shiftEnd : undefined,
+      whatsappPhone,
+      shiftStart,
+      shiftEnd,
     });
     await createNotification(c.env.DB, {
       tenantId: auth.tenantId,
@@ -589,7 +645,7 @@ app.post('/api/transcribe', requireAuth, enforceSameOrigin, async (c) => {
   try {
     const auth = c.get('auth');
     const tenantId = auth.tenantId;
-    const currentTenant = await getTenantById(c.env.DB, tenantId);
+    const currentTenant = c.get('authTenant');
     if (isTenantSubscriptionPaused(currentTenant)) {
       return c.json(
         {
@@ -756,7 +812,7 @@ app.post('/api/transcribe', requireAuth, enforceSameOrigin, async (c) => {
 app.post('/api/sales/parse-text', requireAuth, enforceSameOrigin, async (c) => {
   try {
     const tenantId = c.get('auth').tenantId;
-    const currentTenant = await getTenantById(c.env.DB, tenantId);
+    const currentTenant = c.get('authTenant');
     if (isTenantSubscriptionPaused(currentTenant)) {
       return c.json(
         {
@@ -768,7 +824,7 @@ app.post('/api/sales/parse-text', requireAuth, enforceSameOrigin, async (c) => {
     }
 
     const body = await readJsonBody(c);
-    const cleanText = String(body.text || '').trim();
+    const cleanText = clampText(body.text, 4000);
     if (!cleanText) {
       return c.json({ error: 'Escribí o dictá al menos una operación.' }, 400);
     }
@@ -793,13 +849,8 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
   try {
     const auth = c.get('auth');
     const tenantId = auth.tenantId;
-    const [currentTenant, profile] = await Promise.all([
-      getTenantById(c.env.DB, tenantId),
-      getProfileById(c.env.DB, auth.profileId),
-    ]);
-    if (!profile) {
-      return c.json({ error: 'Perfil no encontrado.' }, 401);
-    }
+    const currentTenant = c.get('authTenant');
+    const profile = c.get('authProfile');
     if (isTenantSubscriptionPaused(currentTenant)) {
       return c.json(
         {
@@ -823,22 +874,49 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
     if (!Array.isArray(drafts) || drafts.length === 0) {
       return c.json({ error: 'No hay operaciones confirmadas para guardar.' }, 400);
     }
+    if (drafts.length > 50) {
+      return c.json({ error: 'Máximo 50 operaciones por confirmación.' }, 400);
+    }
 
-    const sanitizedDrafts: ParsedSaleDraft[] = drafts.map((d: ParsedSaleDraft) => ({
-      productName: String(d.productName || 'Operación').trim(),
-      category: d.category || 'Varios',
-      quantity: Math.max(1, Math.round(Number(d.quantity) || 1)),
-      unitPrice: Math.max(0, Number(d.unitPrice) || 0),
-      paymentMethod: d.paymentMethod || 'Efectivo',
-      entryType: d.entryType || 'sale',
-      ...(d.operationType ? { operationType: d.operationType } : {}),
-      ...(d.customerName ? { customerName: String(d.customerName).trim() } : {}),
-      ...(d.customerKey ? { customerKey: String(d.customerKey).trim() } : {}),
-      ...(d.supplierName ? { supplierName: String(d.supplierName).trim() } : {}),
-      ...(d.comprobante ? { comprobante: String(d.comprobante).trim() } : {}),
-      ...(d.envaseTipo ? { envaseTipo: String(d.envaseTipo).trim() } : {}),
-      ...(d.rawTranscript ? { rawTranscript: String(d.rawTranscript) } : {}),
-    }));
+    const sanitizedDrafts: ParsedSaleDraft[] = drafts
+      .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+      .map((d) => {
+        const rawQty = Number(d.quantity);
+        const safeQty = Number.isFinite(rawQty) ? Math.min(10_000, Math.max(1, Math.round(rawQty))) : 1;
+        const rawPrice = Number(d.unitPrice);
+        const safePrice = Number.isFinite(rawPrice) ? Math.min(100_000_000, Math.max(0, rawPrice)) : 0;
+        const category = VALID_CATEGORIES.has(d.category as ProductCategory)
+          ? (d.category as ProductCategory)
+          : 'Varios';
+        const paymentMethod = VALID_PAYMENTS.has(d.paymentMethod as PaymentMethod)
+          ? (d.paymentMethod as PaymentMethod)
+          : 'Efectivo';
+        const entryType = VALID_ENTRY_TYPES.has(d.entryType as SaleEntryType)
+          ? (d.entryType as SaleEntryType)
+          : 'sale';
+
+        return {
+          productName: clampText(d.productName || 'Operación', 180) || 'Operación',
+          category,
+          quantity: safeQty,
+          unitPrice: safePrice,
+          paymentMethod,
+          entryType,
+          ...(typeof d.operationType === 'string' && d.operationType.length <= 40
+            ? { operationType: d.operationType as ParsedSaleDraft['operationType'] }
+            : {}),
+          ...(d.customerName ? { customerName: clampText(d.customerName, 120) } : {}),
+          ...(d.customerKey ? { customerKey: clampText(d.customerKey, 120) } : {}),
+          ...(d.supplierName ? { supplierName: clampText(d.supplierName, 120) } : {}),
+          ...(d.comprobante ? { comprobante: clampText(d.comprobante, 80) } : {}),
+          ...(d.envaseTipo ? { envaseTipo: clampText(d.envaseTipo, 80) } : {}),
+          ...(d.rawTranscript ? { rawTranscript: clampText(d.rawTranscript, 2000) } : {}),
+        };
+      });
+
+    if (sanitizedDrafts.length === 0) {
+      return c.json({ error: 'No hay operaciones válidas para guardar.' }, 400);
+    }
 
     const validSource: SaleSource =
       source === 'manual' || source === 'web_audio' ? source : 'web_texto';
@@ -854,20 +932,22 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
       profileName: profile.fullName.replace(/\s*\(.*\)$/, ''),
       drafts: sanitizedDrafts,
       source: validSource,
-      rawTranscript: rawTranscript ? String(rawTranscript) : undefined,
-      idempotencyKey: idempotencyKey ? String(idempotencyKey) : undefined,
+      rawTranscript: rawTranscript ? clampText(rawTranscript, 4000) : undefined,
+      idempotencyKey: idempotencyKey ? clampText(idempotencyKey, 160) : undefined,
       voiceMeta: metaObj
         ? {
-            model: typeof metaObj.model === 'string' ? metaObj.model : undefined,
+            model: typeof metaObj.model === 'string' ? clampText(metaObj.model, 80) : undefined,
             audioSeconds:
-              typeof metaObj.audioSeconds === 'number'
-                ? metaObj.audioSeconds
+              typeof metaObj.audioSeconds === 'number' && Number.isFinite(metaObj.audioSeconds)
+                ? Math.max(0, metaObj.audioSeconds)
                 : undefined,
             latencyMs:
-              typeof metaObj.latencyMs === 'number' ? metaObj.latencyMs : undefined,
+              typeof metaObj.latencyMs === 'number' && Number.isFinite(metaObj.latencyMs)
+                ? Math.max(0, metaObj.latencyMs)
+                : undefined,
             estimatedCostUsd:
-              typeof metaObj.estimatedCostUsd === 'number'
-                ? metaObj.estimatedCostUsd
+              typeof metaObj.estimatedCostUsd === 'number' && Number.isFinite(metaObj.estimatedCostUsd)
+                ? Math.max(0, metaObj.estimatedCostUsd)
                 : undefined,
           }
         : undefined,
@@ -953,7 +1033,41 @@ app.patch('/api/tenant/voice-settings', requireAuth, enforceSameOrigin, async (c
     );
   }
   const body = await readJsonBody(c);
-  const config = await updateKioscoVoiceConfig(c.env.DB, auth.tenantId, body);
+  const patch: Record<string, unknown> = {};
+  if (body.currency === 'ARS' || body.currency === 'USD' || body.currency === 'UYU') {
+    patch.currency = body.currency;
+  }
+  if (typeof body.audioRetentionDays === 'number' && Number.isFinite(body.audioRetentionDays)) {
+    patch.audioRetentionDays = body.audioRetentionDays;
+  }
+  if (typeof body.dailyBudgetUsd === 'number' && Number.isFinite(body.dailyBudgetUsd)) {
+    patch.dailyBudgetUsd = Math.min(500, Math.max(0.05, body.dailyBudgetUsd));
+  }
+  if (typeof body.monthlyBudgetUsd === 'number' && Number.isFinite(body.monthlyBudgetUsd)) {
+    patch.monthlyBudgetUsd = Math.min(5000, Math.max(0.1, body.monthlyBudgetUsd));
+  }
+  if (body.envaseRatios && typeof body.envaseRatios === 'object') {
+    const rawRatios = body.envaseRatios as Record<string, unknown>;
+    const cleanRatios: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawRatios).slice(0, 20)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000) {
+        cleanRatios[clampText(k, 40)] = v;
+      }
+    }
+    patch.envaseRatios = cleanRatios;
+  }
+  if (Array.isArray(body.glossary)) {
+    patch.glossary = body.glossary.slice(0, 200).map((g: unknown) => {
+      const entry = (g && typeof g === 'object' ? g : {}) as Record<string, unknown>;
+      return {
+        id: typeof entry.id === 'string' ? clampText(entry.id, 32) : undefined,
+        heard: clampText(entry.heard, 80),
+        normalized: clampText(entry.normalized, 80),
+      };
+    });
+  }
+
+  const config = await updateKioscoVoiceConfig(c.env.DB, auth.tenantId, patch);
   const usage = await getVoiceUsageSummary(c.env.DB, auth.tenantId);
   return c.json({ config, usage });
 });
@@ -968,15 +1082,16 @@ app.post('/api/fiados/rename', requireAuth, enforceSameOrigin, async (c) => {
     );
   }
   const body = await readJsonBody(c);
-  const { oldCustomerKey, targetDisplayName } = body;
+  const oldCustomerKey = clampText(body.oldCustomerKey, 120);
+  const targetDisplayName = clampText(body.targetDisplayName, 120);
   if (!oldCustomerKey || !targetDisplayName) {
     return c.json({ error: 'Indicá el cliente original y el nombre final.' }, 400);
   }
   const updatedCount = await renameOrMergeFiadoCustomer(
     c.env.DB,
     auth.tenantId,
-    String(oldCustomerKey),
-    String(targetDisplayName)
+    oldCustomerKey,
+    targetDisplayName
   );
   const items = await listSalesForTenant(c.env.DB, auth.tenantId);
   return c.json({ updatedCount, items });
@@ -991,15 +1106,15 @@ app.post('/api/fiados/customer-privacy', requireAuth, enforceSameOrigin, async (
     );
   }
   const body = await readJsonBody(c);
-  const { customerKey, deleteAfterExport } = body;
+  const customerKey = clampText(body.customerKey, 120);
   if (!customerKey) {
     return c.json({ error: 'Indicá el cliente.' }, 400);
   }
   const result = await exportOrDeleteCustomerData(
     c.env.DB,
     auth.tenantId,
-    String(customerKey),
-    Boolean(deleteAfterExport)
+    customerKey,
+    Boolean(body.deleteAfterExport)
   );
   const items = await listSalesForTenant(c.env.DB, auth.tenantId);
   return c.json({ ...result, items });
@@ -1007,7 +1122,7 @@ app.post('/api/fiados/customer-privacy', requireAuth, enforceSameOrigin, async (
 
 app.patch('/api/sales/:id', requireAuth, enforceSameOrigin, async (c) => {
   const auth = c.get('auth');
-  const currentTenant = await getTenantById(c.env.DB, auth.tenantId);
+  const currentTenant = c.get('authTenant');
   if (isTenantSubscriptionPaused(currentTenant)) {
     return c.json(
       { error: 'Tu servicio está pausado. Renová para editar ventas.' },
@@ -1032,19 +1147,45 @@ app.patch('/api/sales/:id', requireAuth, enforceSameOrigin, async (c) => {
     );
   }
 
-  const editorProfile = await getProfileById(c.env.DB, auth.profileId);
+  const editorProfile = c.get('authProfile');
   const body = await readJsonBody(c);
+  const safePatch: Partial<{
+    productName: string;
+    category: ProductCategory;
+    quantity: number;
+    unitPrice: number;
+    paymentMethod: PaymentMethod;
+    customerName: string;
+  }> = {};
+
+  if (typeof body.productName === 'string' && body.productName.trim()) {
+    safePatch.productName = clampText(body.productName, 180);
+  }
+  if (VALID_CATEGORIES.has(body.category as ProductCategory)) {
+    safePatch.category = body.category as ProductCategory;
+  }
+  if (typeof body.quantity === 'number' && Number.isFinite(body.quantity) && body.quantity > 0) {
+    safePatch.quantity = Math.min(10_000, Math.round(body.quantity));
+  }
+  if (typeof body.unitPrice === 'number' && Number.isFinite(body.unitPrice) && body.unitPrice >= 0) {
+    safePatch.unitPrice = Math.min(100_000_000, body.unitPrice);
+  }
+  if (VALID_PAYMENTS.has(body.paymentMethod as PaymentMethod)) {
+    safePatch.paymentMethod = body.paymentMethod as PaymentMethod;
+  }
+  if (typeof body.customerName === 'string') {
+    safePatch.customerName = clampText(body.customerName, 120);
+  }
+
   const updated = await updateSaleItem(
     c.env.DB,
     saleId,
     auth.tenantId,
-    body,
-    editorProfile
-      ? {
-          name: editorProfile.fullName.replace(/\s*\(.*\)$/, ''),
-          role: auth.role,
-        }
-      : undefined
+    safePatch,
+    {
+      name: editorProfile.fullName.replace(/\s*\(.*\)$/, ''),
+      role: auth.role,
+    }
   );
   if (!updated) {
     return c.json({ error: 'Venta no encontrada.' }, 404);
@@ -1054,7 +1195,7 @@ app.patch('/api/sales/:id', requireAuth, enforceSameOrigin, async (c) => {
 
 app.patch('/api/sales/:id/settle-fiado', requireAuth, enforceSameOrigin, async (c) => {
   const auth = c.get('auth');
-  const currentTenant = await getTenantById(c.env.DB, auth.tenantId);
+  const currentTenant = c.get('authTenant');
   if (isTenantSubscriptionPaused(currentTenant)) {
     return c.json(
       { error: 'Tu servicio está pausado. Renová para cobrar fiados en el sistema.' },
@@ -1063,11 +1204,6 @@ app.patch('/api/sales/:id/settle-fiado', requireAuth, enforceSameOrigin, async (
   }
 
   const saleId = c.req.param('id') || '';
-  const existing = await getSaleById(c.env.DB, saleId, auth.tenantId);
-  if (!existing) {
-    return c.json({ error: 'Registro no encontrado.' }, 404);
-  }
-
   const body = await readJsonBody(c);
   const method = body.paidMethod;
   const validPaidMethod =
@@ -1084,7 +1220,7 @@ app.patch('/api/sales/:id/settle-fiado', requireAuth, enforceSameOrigin, async (
 
 app.patch('/api/sales/:id/return-envase', requireAuth, enforceSameOrigin, async (c) => {
   const auth = c.get('auth');
-  const currentTenant = await getTenantById(c.env.DB, auth.tenantId);
+  const currentTenant = c.get('authTenant');
   if (isTenantSubscriptionPaused(currentTenant)) {
     return c.json(
       { error: 'Tu servicio está pausado. Renová para marcar devoluciones de envases.' },
@@ -1102,7 +1238,7 @@ app.patch('/api/sales/:id/return-envase', requireAuth, enforceSameOrigin, async 
 
 app.delete('/api/sales/:id', requireAuth, enforceSameOrigin, async (c) => {
   const auth = c.get('auth');
-  const currentTenant = await getTenantById(c.env.DB, auth.tenantId);
+  const currentTenant = c.get('authTenant');
   if (isTenantSubscriptionPaused(currentTenant)) {
     return c.json(
       { error: 'Tu servicio está pausado. Renová para modificar registros.' },
@@ -1129,9 +1265,9 @@ app.get('/api/webhook/whatsapp', (c) => {
   const mode = c.req.query('hub.mode');
   const token = c.req.query('hub.verify_token');
   const challenge = c.req.query('hub.challenge') || '';
-  const expected = c.env.WHATSAPP_VERIFY_TOKEN?.trim() || 'kioscovoz_verify';
+  const expected = c.env.WHATSAPP_VERIFY_TOKEN?.trim();
 
-  if (mode === 'subscribe' && token === expected) {
+  if (expected && mode === 'subscribe' && token === expected) {
     return c.text(challenge, 200);
   }
   return c.text('Forbidden', 403);
@@ -1140,7 +1276,8 @@ app.get('/api/webhook/whatsapp', (c) => {
 async function processWhatsappWebhookEvent(
   env: WorkerEnv,
   rawBody: string,
-  tokenHeader: string
+  tokenHeader: string,
+  allowUnscopedPhoneLookup: boolean
 ): Promise<{
   processed: boolean;
   reason?: string;
@@ -1169,7 +1306,8 @@ async function processWhatsappWebhookEvent(
   const resolved = await resolveWhatsappSenderForWebhook(
     env.DB,
     fromPhone,
-    tokenHeader
+    tokenHeader,
+    allowUnscopedPhoneLookup
   );
 
   if (!resolved || !message) {
@@ -1189,7 +1327,7 @@ async function processWhatsappWebhookEvent(
   const groqKey = env.GROQ_API_KEY;
 
   if (message.type === 'text' && message.text?.body) {
-    transcript = String(message.text.body);
+    transcript = clampText(message.text.body, 4000);
     source = 'whatsapp_texto';
   } else if (message.type === 'audio') {
     source = 'whatsapp_audio';
@@ -1261,21 +1399,44 @@ async function processWhatsappWebhookEvent(
 app.post('/api/webhook/whatsapp', async (c) => {
   try {
     const rawBody = await c.req.text();
-    const signatureOk = await verifyWhatsappSignature(
-      rawBody,
-      c.req.header('x-hub-signature-256'),
-      c.env.WHATSAPP_APP_SECRET
-    );
-    if (!signatureOk) {
-      return c.json({ error: 'Invalid webhook signature' }, 403);
+    if (rawBody.length > 512 * 1024) {
+      return c.json({ error: 'Payload too large' }, 413);
     }
 
-    const tokenHeader =
-      c.req.header('x-tenant-token') || c.req.query('tenantToken') || '';
+    const tokenHeader = c.req.header('x-tenant-token')?.trim() || '';
+    const hasAppSecret = Boolean(c.env.WHATSAPP_APP_SECRET?.trim());
 
-    const task = processWhatsappWebhookEvent(c.env, rawBody, tokenHeader).catch(
-      () => undefined
-    );
+    if (hasAppSecret) {
+      const signatureOk = await verifyWhatsappSignature(
+        rawBody,
+        c.req.header('x-hub-signature-256'),
+        c.env.WHATSAPP_APP_SECRET
+      );
+      if (!signatureOk) {
+        return c.json({ error: 'Invalid webhook signature' }, 403);
+      }
+    } else {
+      // Fail closed when WHATSAPP_APP_SECRET is unset: require a valid x-tenant-token header
+      if (!tokenHeader) {
+        return c.json({ error: 'Webhook authentication required' }, 403);
+      }
+      const authorizedSender = await resolveWhatsappSenderForWebhook(
+        c.env.DB,
+        undefined,
+        tokenHeader,
+        false
+      );
+      if (!authorizedSender) {
+        return c.json({ error: 'Invalid tenant webhook token' }, 403);
+      }
+    }
+
+    const task = processWhatsappWebhookEvent(
+      c.env,
+      rawBody,
+      tokenHeader,
+      hasAppSecret
+    ).catch(() => undefined);
 
     // Offload audio download & Groq call in Cloudflare Workers so Meta gets fast 200 ACK
     let scheduledInBackground = false;
@@ -1310,16 +1471,17 @@ app.post('/api/webhook/whatsapp', async (c) => {
 // --- ARCA MODULE WAITLIST ---
 app.post('/api/arca/waitlist', requireAuth, enforceSameOrigin, async (c) => {
   const body = await readJsonBody(c);
-  const { cuit, condicionIva, puntoVenta, contactEmail } = body;
+  const cuit = clampText(body.cuit, 24);
+  const contactEmail = clampText(body.contactEmail, 160);
   if (!cuit || !contactEmail) {
     return c.json({ error: 'Ingresá tu CUIT y email de contacto.' }, 400);
   }
 
   const saved = await saveArcaWaitlist(c.env.DB, c.get('auth').tenantId, {
-    cuit: String(cuit).trim(),
-    condicionIva: String(condicionIva || 'Monotributo'),
-    puntoVenta: Number(puntoVenta) || 1,
-    contactEmail: String(contactEmail).trim(),
+    cuit,
+    condicionIva: clampText(body.condicionIva || 'Monotributo', 60),
+    puntoVenta: Math.min(99999, Math.max(1, Number(body.puntoVenta) || 1)),
+    contactEmail,
   });
   return c.json({ entry: saved }, 201);
 });
@@ -1335,7 +1497,7 @@ app.post('/api/referrals/activate-whatsapp', requireAuth, enforceSameOrigin, asy
   const auth = c.get('auth');
   const body = await readJsonBody(c);
   const whatsappPhone =
-    typeof body.whatsappPhone === 'string' ? body.whatsappPhone : undefined;
+    typeof body.whatsappPhone === 'string' ? clampText(body.whatsappPhone, 40) : undefined;
   const { tenant, rewardGranted } = await activateTenantWhatsappAndReward(
     c.env.DB,
     auth.tenantId,
@@ -1359,21 +1521,15 @@ app.get('/api/support/config', (c) => {
 });
 
 app.post('/api/support', requireAuth, enforceSameOrigin, async (c) => {
-  const auth = c.get('auth');
   const body = await readJsonBody(c);
-  const message = String(body.message || '').trim();
-  const subject = String(body.subject || '').trim();
+  const message = clampText(body.message, 4000);
+  const subject = clampText(body.subject, 200);
   if (!message) {
     return c.json({ error: 'Escribí tu consulta antes de enviarla.' }, 400);
   }
 
-  const [profile, tenant] = await Promise.all([
-    getProfileById(c.env.DB, auth.profileId),
-    getTenantById(c.env.DB, auth.tenantId),
-  ]);
-  if (!profile || !tenant) {
-    return c.json({ error: 'Sesión inválida.' }, 401);
-  }
+  const profile = c.get('authProfile');
+  const tenant = c.get('authTenant');
 
   const supportEmail =
     c.env.SUPPORT_EMAIL?.trim() || 'emirderespaldo@gmail.com';

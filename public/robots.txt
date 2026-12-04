@@ -1,9 +1,0 @@
-User-agent: *
-Allow: /
-Allow: /demo
-Allow: /terminos
-Allow: /privacidad
-Disallow: /api/
-Disallow: /panel
-
-Sitemap: /sitemap.xml

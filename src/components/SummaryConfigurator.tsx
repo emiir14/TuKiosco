@@ -11,7 +11,7 @@ import {
   type SummaryWidgetId,
 } from '../lib/summaryConfig';
 import { Button } from './ui/Button';
-import { Badge, Card } from './ui/Surface';
+import { Card } from './ui/Surface';
 
 interface SummaryConfiguratorProps {
   visibility: SummaryVisibilityConfig;
@@ -131,31 +131,31 @@ export function SummaryConfigurator({
   const canRemove = visibleCount > 1;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header Bar */}
-      <Card className="p-5 sm:p-6">
+      <Card className="p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <SlidersHorizontal className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-semibold text-foreground sm:text-lg">
-                  Configuración del Resumen
-                </h2>
-                <Badge variant="outline" className="font-mono-num">
-                  {visibleCount}/{totalCount} visibles
-                </Badge>
+              <div className="flex flex-wrap items-baseline gap-2">
+                <h3 className="text-sm font-semibold text-foreground sm:text-base">
+                  Módulos visibles en el Resumen
+                </h3>
+                <span className="font-mono-num text-xs text-muted-foreground">
+                  · {visibleCount} de {totalCount} activos
+                </span>
               </div>
-              <p className="mt-1 text-xs leading-relaxed text-muted-foreground sm:text-sm">
-                Esta es la vista previa de tu pantalla principal. Tildá o destildá el casillero
-                arriba de cada módulo para elegir qué querés ver en tu Resumen.
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                Tocá el casillero arriba de cada bloque para mostrarlo u ocultarlo en tu pantalla
+                principal.
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <Button variant="secondary" size="sm" onClick={onResetAll}>
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Restaurar todo</span>
@@ -169,7 +169,15 @@ export function SummaryConfigurator({
       </Card>
 
       {/* Single Unified Full-Width Wireframe Screen */}
-      <div className="space-y-4 rounded-2xl border border-border bg-muted/25 p-3.5 sm:p-5">
+      <div className="space-y-4 rounded-xl border border-border bg-muted/25 p-3.5 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+          <p className="text-xs font-semibold text-foreground">
+            Vista previa interactiva de tu Resumen
+          </p>
+          <span className="text-[0.6875rem] text-muted-foreground">
+            Se guarda automáticamente en este dispositivo
+          </span>
+        </div>
         {/* 1. Quick Capture Bar */}
         <SingleScreenWireframeModule
           id="quickCapture"

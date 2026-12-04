@@ -39,9 +39,10 @@ export function ChangeCalculatorModal({
       open={open}
       onClose={onClose}
       title="Calculadora de vuelto"
+      subtitle="Cargá el total y tocá un billete para calcular el vuelto al instante."
       titleId="change-calculator-title"
       closeLabel="Cerrar calculadora de vuelto"
-      maxWidthClass="max-w-md"
+      size="sm"
       footer={
         <div className="flex w-full items-center justify-between gap-2">
           <Button

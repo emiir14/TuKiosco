@@ -7,22 +7,36 @@ import {
   SALE_SOURCE_LABELS,
 } from '../lib/analytics';
 
+export function sanitizeExcelCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  const text = String(value);
+  if (!text) return '';
+  // Guard against spreadsheet formula execution even when preceded by whitespace or control chars
+  const trimmedLeading = text.replace(/^[\s\u0000-\u001F]+/, '');
+  if (/^[=+\-@\t\r]/.test(trimmedLeading) || /^[\t\r]/.test(text)) {
+    return `'${text}`;
+  }
+  return text;
+}
+
 function buildSalesOnlyWorksheet(items: SaleItem[]): XLSX.WorkSheet {
   const rows = items.map((item) => {
     const dt = new Date(item.createdAt);
     return {
       Fecha: dt.toLocaleDateString('es-AR'),
       Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
-      Producto: item.productName,
-      Categoría: item.category,
+      Producto: sanitizeExcelCell(item.productName),
+      Categoría: sanitizeExcelCell(item.category),
       Cantidad: item.quantity,
       'Precio Unitario ($)': item.unitPrice,
       'Total ($)': item.totalPrice,
-      'Medio de Pago': item.paymentMethod,
-      Origen: item.fiadoPaid
-        ? `Cobro fiado (${item.customerName || 'Cliente'})`
-        : SALE_SOURCE_LABELS[item.source] || item.source,
-      'Cajero / Registró': item.createdByName,
+      'Medio de Pago': sanitizeExcelCell(item.paymentMethod),
+      Origen: sanitizeExcelCell(
+        item.fiadoPaid
+          ? `Cobro fiado (${item.customerName || 'Cliente'})`
+          : SALE_SOURCE_LABELS[item.source] || item.source
+      ),
+      'Cajero / Registró': sanitizeExcelCell(item.createdByName),
     };
   });
 
@@ -52,13 +66,15 @@ function buildFiadosWorksheet(items: SaleItem[]): XLSX.WorkSheet {
     return {
       Fecha: dt.toLocaleDateString('es-AR'),
       Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
-      'Cliente (Quién debe)': item.customerName || 'Cliente sin nombre',
-      'Qué llevó': `${item.quantity}x ${item.productName}`,
+      'Cliente (Quién debe)': sanitizeExcelCell(item.customerName || 'Cliente sin nombre'),
+      'Qué llevó': sanitizeExcelCell(`${item.quantity}x ${item.productName}`),
       'Monto ($)': item.totalPrice,
-      Estado: item.fiadoPaid
-        ? `Cobrado (${item.fiadoPaidMethod || item.paymentMethod})`
-        : 'Pendiente de cobro',
-      'Anotado por': item.createdByName,
+      Estado: sanitizeExcelCell(
+        item.fiadoPaid
+          ? `Cobrado (${item.fiadoPaidMethod || item.paymentMethod})`
+          : 'Pendiente de cobro'
+      ),
+      'Anotado por': sanitizeExcelCell(item.createdByName),
     };
   });
   const ws = XLSX.utils.json_to_sheet(
@@ -84,12 +100,12 @@ function buildSuppliersWorksheet(items: SaleItem[]): XLSX.WorkSheet {
     return {
       Fecha: dt.toLocaleDateString('es-AR'),
       Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
-      'Proveedor / Concepto': item.productName,
-      'Factura / Remito': item.comprobante || '',
-      'Medio de Pago': item.paymentMethod,
+      'Proveedor / Concepto': sanitizeExcelCell(item.productName),
+      'Factura / Remito': sanitizeExcelCell(item.comprobante || ''),
+      'Medio de Pago': sanitizeExcelCell(item.paymentMethod),
       'Monto Pagado ($)': item.totalPrice,
-      'Registrado por': item.createdByName,
-      Detalle: item.rawTranscript || '',
+      'Registrado por': sanitizeExcelCell(item.createdByName),
+      Detalle: sanitizeExcelCell(item.rawTranscript || ''),
     };
   });
   const ws = XLSX.utils.json_to_sheet(
@@ -116,15 +132,15 @@ function buildEnvasesWorksheet(clientItems: SaleItem[]): XLSX.WorkSheet {
       item.entryType === 'devolucion_envases'
         ? 'Devolución de cliente'
         : 'Me deben envase (Cliente)',
-    Cliente: item.customerName || 'Cliente',
-    Envase: item.productName,
+    Cliente: sanitizeExcelCell(item.customerName || 'Cliente'),
+    Envase: sanitizeExcelCell(item.productName),
     Cantidad: item.quantity,
     Estado:
       item.entryType === 'devolucion_envases' || item.envaseReturned
         ? 'Devuelto'
         : 'Pendiente',
     Fecha: new Date(item.createdAt).toLocaleDateString('es-AR'),
-    'Registrado por': item.createdByName,
+    'Registrado por': sanitizeExcelCell(item.createdByName),
   }));
   const ws = XLSX.utils.json_to_sheet(
     rows.length > 0
@@ -146,8 +162,8 @@ function buildEnvasesWorksheet(clientItems: SaleItem[]): XLSX.WorkSheet {
 function buildTopProductsWorksheet(items: SaleItem[]): XLSX.WorkSheet {
   const topProducts = computeTopProducts(items, 50, 'revenue').map((p, idx) => ({
     Ranking: idx + 1,
-    Producto: p.productName,
-    Categoría: p.category,
+    Producto: sanitizeExcelCell(p.productName),
+    Categoría: sanitizeExcelCell(p.category),
     'Unidades Vendidas': p.unitsSold,
     'Total Recaudado ($)': p.revenue,
   }));
@@ -206,10 +222,12 @@ export function exportFullBackupToExcel(input: {
 
   const fiadoAccounts = computeFiadoAccounts(sales);
   const fiadoRows = fiadoAccounts.pending.map((cust) => ({
-    Cliente: cust.customerName,
+    Cliente: sanitizeExcelCell(cust.customerName),
     'Saldo Pendiente ($)': cust.pendingTotal,
     'Cantidad de Ítems': cust.items.length,
-    Detalle: cust.items.map((i) => `${i.quantity}x ${i.productName}`).join(' · '),
+    Detalle: sanitizeExcelCell(
+      cust.items.map((i) => `${i.quantity}x ${i.productName}`).join(' · ')
+    ),
   }));
   const wsFiado = XLSX.utils.json_to_sheet(
     fiadoRows.length > 0
@@ -220,13 +238,13 @@ export function exportFullBackupToExcel(input: {
   XLSX.utils.book_append_sheet(wb, wsFiado, 'Resumen Fiados');
 
   const teamRows = profiles.map((p) => ({
-    Nombre: p.fullName,
-    Email: p.email,
+    Nombre: sanitizeExcelCell(p.fullName),
+    Email: sanitizeExcelCell(p.email),
     Rol: p.role === 'owner' ? 'Dueño' : 'Cajero',
     Estado: p.active ? 'Activo' : 'Inactivo',
-    'WhatsApp Autorizado': p.whatsappPhone || '',
-    'Horario Entrada': p.shiftStart || '',
-    'Horario Salida': p.shiftEnd || '',
+    'WhatsApp Autorizado': sanitizeExcelCell(p.whatsappPhone || ''),
+    'Horario Entrada': sanitizeExcelCell(p.shiftStart || ''),
+    'Horario Salida': sanitizeExcelCell(p.shiftEnd || ''),
   }));
   const wsTeam = XLSX.utils.json_to_sheet(teamRows);
   wsTeam['!cols'] = [

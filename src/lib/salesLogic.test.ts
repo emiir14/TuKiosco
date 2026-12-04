@@ -1013,20 +1013,9 @@ test('Groq cost estimator bills 10s minimum per request and prompt-echo filter p
   assert.equal(isShortClipPromptEcho('Venta en un kiosco argentino.', 1.4), false);
 });
 
-test('font scale options, shared currency/initials helpers, and structuredOpToParsedDraft behave consistently', async () => {
-  const {
-    DEFAULT_FONT_SCALE,
-    FONT_SCALE_OPTIONS,
-    isValidFontScaleId,
-  } = await import('./themes');
+test('shared currency/initials helpers and structuredOpToParsedDraft behave consistently', async () => {
   const { formatARS, getInitials } = await import('./analytics');
   const { structuredOpToParsedDraft } = await import('./voicePostprocess');
-
-  assert.equal(DEFAULT_FONT_SCALE, 'md');
-  assert.equal(FONT_SCALE_OPTIONS.length, 5);
-  assert.equal(isValidFontScaleId('xs'), true);
-  assert.equal(isValidFontScaleId('xl'), true);
-  assert.equal(isValidFontScaleId('xxl'), false);
 
   assert.match(formatARS(2500, 'ARS'), /2\.500/);
   assert.match(formatARS(12.5, 'USD'), /12,5/);
@@ -1163,4 +1152,15 @@ test('computeChangeDue and computePendingCashTotal compute exact change, shortfa
   assert.equal(totalCash, 5100);
 });
 
+test('sanitizeExcelCell neutralizes formula injection payloads including leading whitespace prefixes', async () => {
+  const { sanitizeExcelCell } = await import('../utils/excelExport');
 
+  assert.equal(sanitizeExcelCell('=CMD|"/C calc"!A0'), "'=CMD|\"/C calc\"!A0");
+  assert.equal(sanitizeExcelCell('+SUM(A1:A2)'), "'+SUM(A1:A2)");
+  assert.equal(sanitizeExcelCell('-1+1'), "'-1+1");
+  assert.equal(sanitizeExcelCell('@SUM(1,1)'), "'@SUM(1,1)");
+  assert.equal(sanitizeExcelCell('  =HYPERLINK("https://evil.test","x")'), "'  =HYPERLINK(\"https://evil.test\",\"x\")");
+  assert.equal(sanitizeExcelCell('\t=1+1'), "'\t=1+1");
+  assert.equal(sanitizeExcelCell('Coca Cola 500ml'), 'Coca Cola 500ml');
+  assert.equal(sanitizeExcelCell(null), '');
+});

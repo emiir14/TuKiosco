@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Columns3,
@@ -51,9 +51,35 @@ export function UsersPanel({
   });
 
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const colsMenuRef = useRef<HTMLDivElement>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
+
+  useEffect(() => {
+    if (!showColsMenu && !openMenuId) return;
+    function onPointerDown(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (showColsMenu && colsMenuRef.current && target && !colsMenuRef.current.contains(target)) {
+        setShowColsMenu(false);
+      }
+      if (openMenuId && target && !target.closest('[data-user-row-menu]')) {
+        setOpenMenuId(null);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setShowColsMenu(false);
+        setOpenMenuId(null);
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showColsMenu, openMenuId]);
 
   // Add User Modal state
   const [showAddModal, setShowAddModal] = useState(false);
@@ -371,7 +397,7 @@ export function UsersPanel({
             </div>
           </div>
 
-          <div className="relative">
+          <div ref={colsMenuRef} className="relative">
             <Button
               variant="secondary"
               size="sm"
@@ -542,7 +568,7 @@ export function UsersPanel({
                         </td>
                       )}
 
-                      <td className="relative px-4 py-3 text-right">
+                      <td data-user-row-menu className="relative px-4 py-3 text-right">
                         <button
                           type="button"
                           onClick={() =>
@@ -610,11 +636,23 @@ export function UsersPanel({
         open={showAddModal}
         onClose={() => setShowAddModal(false)}
         title="Agregar usuario al kiosco"
+        subtitle="Definí rol, turno y WhatsApp habilitado para dictar ventas."
         titleId="add-user-modal-title"
         closeLabel="Cerrar"
-        maxWidthClass="max-w-md"
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setShowAddModal(false)}>
+              Cancelar
+            </Button>
+            <Button type="submit" form="usr-add-form" variant="primary" size="sm" disabled={addLoading}>
+              <CheckCircle2 className="h-4 w-4" />
+              <span>{addLoading ? 'Guardando...' : 'Crear usuario'}</span>
+            </Button>
+          </>
+        }
       >
-        <form onSubmit={handleCreateUser} className="space-y-3.5">
+        <form id="usr-add-form" onSubmit={handleCreateUser} className="space-y-3.5">
           {addError && <AlertBanner tone="error">{addError}</AlertBanner>}
 
           <div>
@@ -698,21 +736,12 @@ export function UsersPanel({
               id="usr-add-pass"
               type="password"
               required
-              minLength={4}
-              placeholder="Mínimo 4 caracteres"
+              minLength={6}
+              maxLength={128}
+              placeholder="Mínimo 6 caracteres"
               value={addPassword}
               onChange={(e) => setAddPassword(e.target.value)}
             />
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setShowAddModal(false)}>
-              Cancelar
-            </Button>
-            <Button type="submit" variant="primary" disabled={addLoading}>
-              <CheckCircle2 className="h-4 w-4" />
-              <span>{addLoading ? 'Guardando...' : 'Crear usuario'}</span>
-            </Button>
           </div>
         </form>
       </Modal>
@@ -722,12 +751,23 @@ export function UsersPanel({
         open={Boolean(editingUser)}
         onClose={() => setEditingUser(null)}
         title="Editar usuario"
+        subtitle={editingUser ? editingUser.email : undefined}
         titleId="edit-user-modal-title"
         closeLabel="Cerrar"
-        maxWidthClass="max-w-md"
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setEditingUser(null)}>
+              Cancelar
+            </Button>
+            <Button type="submit" form="usr-edit-form" variant="primary" size="sm" disabled={editLoading}>
+              <span>{editLoading ? 'Guardando...' : 'Guardar cambios'}</span>
+            </Button>
+          </>
+        }
       >
         {editingUser && (
-          <form onSubmit={handleSaveEdit} className="space-y-3.5">
+          <form id="usr-edit-form" onSubmit={handleSaveEdit} className="space-y-3.5">
             {editError && <AlertBanner tone="error">{editError}</AlertBanner>}
 
             <div>
@@ -790,15 +830,6 @@ export function UsersPanel({
                   className="font-mono-num"
                 />
               </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <Button variant="secondary" onClick={() => setEditingUser(null)}>
-                Cancelar
-              </Button>
-              <Button type="submit" variant="primary" disabled={editLoading}>
-                <span>{editLoading ? 'Guardando...' : 'Guardar cambios'}</span>
-              </Button>
             </div>
           </form>
         )}

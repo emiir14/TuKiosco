@@ -26,6 +26,7 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Package,
   PanelLeft,
   PauseCircle,
   PlayCircle,
@@ -98,8 +99,7 @@ import {
   computePendingCashTotal,
   type CounterPaymentMethod,
 } from '../lib/counterMode';
-import type { FontScaleId, ThemeId } from '../lib/themes';
-import { exportFullBackupToExcel } from '../utils/excelExport';
+import type { ThemeId } from '../lib/themes';
 import { ChangeCalculatorModal } from './ChangeCalculatorModal';
 import { CounterModePanel } from './CounterModePanel';
 import { NotificationBellPopover, NotificationsPage } from './NotificationsCenter';
@@ -112,10 +112,12 @@ import {
   UndoRecentConfirmBanner,
   VoiceConfirmationCards,
 } from './VoiceConfirmationCards';
-import { VoiceSettingsPanel } from './VoiceSettingsPanel';
+import {
+  VoiceSettingsPanel,
+  type VoiceSettingsSection,
+} from './VoiceSettingsPanel';
 import { Button } from './ui/Button';
 import { CompactFilterBar } from './ui/CompactFilterBar';
-import { FontScaleControl } from './ui/FontScaleControl';
 import { Modal } from './ui/Modal';
 import {
   AlertBanner,
@@ -158,10 +160,8 @@ interface DashboardAppProps {
   session: AuthSession;
   darkMode: boolean;
   activeTheme: ThemeId;
-  fontScale: FontScaleId;
   onToggleTheme: (e?: MouseEvent<HTMLButtonElement>) => void;
   onSelectTheme: (theme: ThemeId, origin?: { clientX: number; clientY: number }) => void;
-  onChangeFontScale: (next: FontScaleId) => void;
   onSessionChange: (next: AuthSession) => void;
   onLogout: () => void;
   onOpenLegal: (tab: 'terms' | 'privacy') => void;
@@ -180,16 +180,15 @@ export function DashboardApp({
   session,
   darkMode,
   activeTheme,
-  fontScale,
   onToggleTheme,
   onSelectTheme,
-  onChangeFontScale,
   onSessionChange,
   onLogout,
   onOpenLegal,
 }: DashboardAppProps) {
   const prefersReducedMotion = useReducedMotion();
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [settingsSection, setSettingsSection] = useState<'resumen' | VoiceSettingsSection>('resumen');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -201,6 +200,7 @@ export function DashboardApp({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const syncVersionRef = useRef<string>('');
 
   const isPaused = isTenantSubscriptionPaused(session.tenant);
 
@@ -251,6 +251,21 @@ export function DashboardApp({
       setActiveTab('overview');
     }
   }, [session.profile.role, activeTab]);
+
+  // Close mobile administration drawer with Escape and lock background scroll
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   // Voice Settings, Telemetry & Quota state
   const [voiceConfig, setVoiceConfig] = useState<KioscoVoiceConfig>(DEFAULT_KIOSCO_VOICE_CONFIG);
@@ -457,6 +472,7 @@ export function DashboardApp({
 
   // Stateless foreground sync for Cloudflare Workers & D1 (zero persistent sockets/Durable Objects)
   useEffect(() => {
+    syncVersionRef.current = '';
     let cancelled = false;
     let inFlight = false;
 
@@ -467,7 +483,10 @@ export function DashboardApp({
       }
       inFlight = true;
       try {
-        const res = await fetch('/api/sync', {
+        const versionQs = syncVersionRef.current
+          ? `?v=${encodeURIComponent(syncVersionRef.current)}`
+          : '';
+        const res = await fetch(`/api/sync${versionQs}`, {
           headers: { Authorization: `Bearer ${session.token}` },
         });
         if (!res.ok) {
@@ -475,12 +494,18 @@ export function DashboardApp({
           return;
         }
         const data = (await res.json()) as {
+          unchanged?: boolean;
+          version?: string;
           tenant?: TenantInfo;
           sales?: SaleItem[];
           notifications?: AppNotification[];
         };
         if (cancelled) return;
         setSyncActive(true);
+        if (data.version) {
+          syncVersionRef.current = data.version;
+        }
+        if (data.unchanged) return;
         if (Array.isArray(data.sales)) {
           setSales(data.sales);
         }
@@ -1623,10 +1648,13 @@ export function DashboardApp({
     setExportingBackup(true);
     setSubFeedback(null);
     try {
-      const res = await fetch('/api/tenants/export', {
-        headers: { Authorization: `Bearer ${session.token}` },
-      });
-      if (res.ok) {
+      const [{ exportFullBackupToExcel }, res] = await Promise.all([
+        import('../utils/excelExport'),
+        fetch('/api/tenants/export', {
+          headers: { Authorization: `Bearer ${session.token}` },
+        }).catch(() => null),
+      ]);
+      if (res && res.ok) {
         const payload = await res.json();
         exportFullBackupToExcel({
           tenant: payload.tenant || session.tenant,
@@ -1646,6 +1674,7 @@ export function DashboardApp({
           'Descargamos tu respaldo completo en Excel (ventas, gastos, productos, fiados y equipo).',
       });
     } catch {
+      const { exportFullBackupToExcel } = await import('../utils/excelExport');
       exportFullBackupToExcel({
         tenant: session.tenant,
         sales,
@@ -1785,7 +1814,7 @@ export function DashboardApp({
       group: 'administracion',
       label: 'Configuración',
       shortLabel: 'Config',
-      pageTitle: 'Configuración del Resumen',
+      pageTitle: 'Configuración',
       icon: SlidersHorizontal,
     },
   ];
@@ -3420,31 +3449,144 @@ export function DashboardApp({
             </motion.div>
           )}
 
-          {/* TAB: SUMMARY, DISPLAY & VOICE CONFIGURATION */}
-          {activeTab === 'settings' && (
-            <motion.div
-              key="tab-settings"
-              initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
-              className="space-y-6"
-            >
-              <FontScaleControl value={fontScale} onChange={onChangeFontScale} />
-              <SummaryConfigurator
-                visibility={summaryVisibility}
-                onToggleWidget={handleToggleSummaryWidget}
-                onResetAll={handleResetSummaryVisibility}
-                onGoToOverview={() => setActiveTab('overview')}
-              />
-              <VoiceSettingsPanel
-                config={voiceConfig}
-                usage={voiceUsage}
-                userRole={session.profile.role}
-                groqConfigured={groqConfigured}
-                onSaveConfig={handleSaveVoiceConfig}
-              />
-            </motion.div>
-          )}
+          {/* TAB: CONFIGURATION WITH TOP SUB-SECTIONS */}
+          {activeTab === 'settings' && (() => {
+            const SETTINGS_SECTIONS: Array<{
+              id: 'resumen' | VoiceSettingsSection;
+              step: string;
+              label: string;
+              title: string;
+              description: string;
+              icon: typeof SlidersHorizontal;
+            }> = [
+              {
+                id: 'resumen',
+                step: '01',
+                label: 'Resumen',
+                title: 'Pantalla de Resumen',
+                description:
+                  'Elegí qué tarjetas, gráficos y bloques aparecen al abrir tu panel principal.',
+                icon: SlidersHorizontal,
+              },
+              {
+                id: 'envases',
+                step: '02',
+                label: 'Moneda y envases',
+                title: 'Moneda y equivalencias de envases',
+                description:
+                  'Configurá tu moneda y cuántas unidades trae cada cajón, pack o canasta.',
+                icon: Package,
+              },
+              {
+                id: 'voz',
+                step: '03',
+                label: 'Voz y glosario',
+                title: 'Anotador de voz y glosario',
+                description:
+                  'Controlá el consumo de transcripción, topes en USD y palabras propias del mostrador.',
+                icon: Mic,
+              },
+              {
+                id: 'privacidad',
+                step: '04',
+                label: 'Privacidad',
+                title: 'Privacidad y retención de datos',
+                description:
+                  'Definí cuántos días se guardan los registros de audio y gestioná datos de clientes.',
+                icon: ShieldCheck,
+              },
+            ];
+            const activeZone =
+              SETTINGS_SECTIONS.find((s) => s.id === settingsSection) || SETTINGS_SECTIONS[0];
+
+            return (
+              <motion.div
+                key="tab-settings"
+                initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
+                className="space-y-6"
+              >
+                {/* Top Subtítulos Navigation: 2x2 comfortable touch grid on mobile, 4 columns on desktop */}
+                <div className="space-y-3">
+                  <div
+                    role="tablist"
+                    aria-label="Secciones de configuración"
+                    className="grid grid-cols-2 gap-1.5 rounded-xl border border-border bg-muted/45 p-1.5 sm:grid-cols-4"
+                  >
+                    {SETTINGS_SECTIONS.map((sec) => {
+                      const Icon = sec.icon;
+                      const isSelected = settingsSection === sec.id;
+                      return (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          role="tab"
+                          id={`settings-tab-${sec.id}`}
+                          aria-selected={isSelected}
+                          aria-controls={`settings-panel-${sec.id}`}
+                          onClick={() => setSettingsSection(sec.id)}
+                          className={`flex min-h-11 items-center justify-center gap-2 rounded-lg border px-2.5 py-2 text-xs font-semibold transition-all sm:justify-start sm:px-3 ${
+                            isSelected
+                              ? 'border-border bg-card text-foreground shadow-xs'
+                              : 'border-transparent text-muted-foreground hover:bg-card/60 hover:text-foreground'
+                          }`}
+                        >
+                          <Icon
+                            className={`h-4 w-4 shrink-0 ${
+                              isSelected ? 'text-primary' : 'text-muted-foreground'
+                            }`}
+                          />
+                          <span className="whitespace-nowrap">{sec.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Zone Banner */}
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border px-1 pb-3">
+                    <div>
+                      <h2 className="text-base font-semibold text-foreground sm:text-lg">
+                        <span className="font-mono-num mr-2 text-xs font-semibold text-primary">
+                          {activeZone.step}.
+                        </span>
+                        {activeZone.title}
+                      </h2>
+                      <p className="mt-0.5 text-xs text-muted-foreground sm:text-sm">
+                        {activeZone.description}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Active Zone Content */}
+                <div
+                  role="tabpanel"
+                  id={`settings-panel-${activeZone.id}`}
+                  aria-labelledby={`settings-tab-${activeZone.id}`}
+                >
+                  {settingsSection === 'resumen' ? (
+                    <SummaryConfigurator
+                      visibility={summaryVisibility}
+                      onToggleWidget={handleToggleSummaryWidget}
+                      onResetAll={handleResetSummaryVisibility}
+                      onGoToOverview={() => setActiveTab('overview')}
+                    />
+                  ) : (
+                    <VoiceSettingsPanel
+                      activeSection={settingsSection}
+                      config={voiceConfig}
+                      usage={voiceUsage}
+                      userRole={session.profile.role}
+                      groqConfigured={groqConfigured}
+                      onSaveConfig={handleSaveVoiceConfig}
+                      onOpenFiados={() => setActiveTab('sales')}
+                    />
+                  )}
+                </div>
+              </motion.div>
+            );
+          })()}
         </main>
 
         {/* Mobile Slide-Up Administration Drawer */}
@@ -3610,9 +3752,20 @@ export function DashboardApp({
         title="Editar ítem registrado"
         titleId="edit-sale-title"
         closeLabel="Cerrar edición"
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setEditingSale(null)}>
+              Cancelar
+            </Button>
+            <Button type="submit" form="edit-sale-form" variant="primary" size="sm">
+              Guardar cambios
+            </Button>
+          </>
+        }
       >
         {editDraft && (
-          <form onSubmit={saveEditModal} className="space-y-3.5">
+          <form id="edit-sale-form" onSubmit={saveEditModal} className="space-y-3.5">
             {editError && (
               <AlertBanner tone="error" role="alert">
                 {editError}
@@ -3688,15 +3841,6 @@ export function DashboardApp({
                 <option value="Fiado">Fiado</option>
               </Select>
             </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <Button variant="secondary" size="md" onClick={() => setEditingSale(null)}>
-                Cancelar
-              </Button>
-              <Button type="submit" variant="primary" size="md">
-                Guardar cambios
-              </Button>
-            </div>
           </form>
         )}
       </Modal>
@@ -3708,7 +3852,24 @@ export function DashboardApp({
         title="Guía de uso · Palabras clave de voz y base de datos"
         titleId="guide-modal-title"
         closeLabel="Cerrar guía de uso"
-        maxWidthClass="max-w-2xl"
+        size="lg"
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setShowGuideModal(false);
+                setShowSupportModal(true);
+              }}
+              className="font-semibold text-primary underline underline-offset-2 hover:opacity-85"
+            >
+              ¿Tenés dudas? Hablá con Soporte 24/7 →
+            </button>
+            <Button variant="primary" size="sm" onClick={() => setShowGuideModal(false)}>
+              Entendido
+            </Button>
+          </div>
+        }
       >
         <div className="space-y-4 text-xs leading-relaxed text-muted-foreground">
           <p className="rounded-xl border border-border bg-muted/30 px-3.5 py-2.5 text-foreground">
@@ -3882,22 +4043,6 @@ export function DashboardApp({
               </ul>
             </div>
           </div>
-
-          <div className="flex items-center justify-between pt-1">
-            <button
-              type="button"
-              onClick={() => {
-                setShowGuideModal(false);
-                setShowSupportModal(true);
-              }}
-              className="font-semibold text-primary underline underline-offset-2 hover:opacity-85"
-            >
-              ¿Tenés dudas? Hablá con Soporte 24/7 →
-            </button>
-            <Button variant="primary" size="sm" onClick={() => setShowGuideModal(false)}>
-              Entendido
-            </Button>
-          </div>
         </div>
       </Modal>
 
@@ -3906,9 +4051,38 @@ export function DashboardApp({
         open={showSupportModal}
         onClose={() => setShowSupportModal(false)}
         title="Soporte 24/7 · TuKiosco"
+        subtitle="Respondemos a cualquier hora por WhatsApp o por email."
         titleId="support-modal-title"
         closeLabel="Cerrar soporte"
-        maxWidthClass="max-w-md"
+        size="sm"
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <a
+              href={`mailto:${encodeURIComponent(
+                supportConfig.supportEmail
+              )}?subject=${encodeURIComponent(
+                supportSubject.trim() || `Soporte TuKiosco · ${session.tenant.name}`
+              )}&body=${encodeURIComponent(
+                `Kiosco: ${session.tenant.name}\nUsuario: ${session.profile.fullName}\n\n${supportMessage}`
+              )}`}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              <Mail className="h-3.5 w-3.5" />
+              <span>Abrir en mi email</span>
+            </a>
+
+            <Button
+              type="submit"
+              form="support-modal-form"
+              variant="primary"
+              size="sm"
+              disabled={supportSending}
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>{supportSending ? 'Enviando...' : 'Enviar por Email'}</span>
+            </Button>
+          </div>
+        }
       >
         <div className="space-y-4">
           <p className="text-xs leading-relaxed text-muted-foreground">
@@ -3946,7 +4120,7 @@ export function DashboardApp({
             <div className="grow border-t border-border" />
           </div>
 
-          <form onSubmit={handleSupportSubmit} className="space-y-3">
+          <form id="support-modal-form" onSubmit={handleSupportSubmit} className="space-y-3">
             {supportFeedback && (
               <AlertBanner tone={supportFeedback.type}>{supportFeedback.message}</AlertBanner>
             )}
@@ -3972,27 +4146,6 @@ export function DashboardApp({
                 value={supportMessage}
                 onChange={(e) => setSupportMessage(e.target.value)}
               />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <a
-                href={`mailto:${encodeURIComponent(
-                  supportConfig.supportEmail
-                )}?subject=${encodeURIComponent(
-                  supportSubject.trim() || `Soporte TuKiosco · ${session.tenant.name}`
-                )}&body=${encodeURIComponent(
-                  `Kiosco: ${session.tenant.name}\nUsuario: ${session.profile.fullName}\n\n${supportMessage}`
-                )}`}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-              >
-                <Mail className="h-3.5 w-3.5" />
-                <span>Abrir en mi email ({supportConfig.supportEmail})</span>
-              </a>
-
-              <Button type="submit" variant="primary" size="md" disabled={supportSending}>
-                <Send className="h-3.5 w-3.5" />
-                <span>{supportSending ? 'Enviando...' : 'Enviar por Email'}</span>
-              </Button>
             </div>
           </form>
         </div>
@@ -4022,9 +4175,15 @@ export function DashboardApp({
         open={showQueueModal}
         onClose={() => setShowQueueModal(false)}
         title={`Cola local de audios (${queuedJobs.length} pendientes)`}
+        subtitle="Audios guardados en este navegador cuando se corta la conexión."
         titleId="queue-modal-title"
         closeLabel="Cerrar cola"
-        maxWidthClass="max-w-lg"
+        size="md"
+        footer={
+          <Button variant="primary" size="sm" onClick={() => setShowQueueModal(false)}>
+            Cerrar
+          </Button>
+        }
       >
         <div className="space-y-3 text-xs">
           {queuedJobs.length === 0 ? (
@@ -4097,9 +4256,15 @@ export function DashboardApp({
         open={Boolean(managingCustomer)}
         onClose={() => setManagingCustomer(null)}
         title={`Cliente fiado: ${managingCustomer?.customerName || ''}`}
+        subtitle="Unificá el nombre o exportá/borrá sus registros según Ley 25.326."
         titleId="manage-customer-title"
         closeLabel="Cerrar cliente"
-        maxWidthClass="max-w-md"
+        size="sm"
+        footer={
+          <Button variant="secondary" size="sm" onClick={() => setManagingCustomer(null)}>
+            Cerrar
+          </Button>
+        }
       >
         {managingCustomer && (
           <div className="space-y-4 text-xs">

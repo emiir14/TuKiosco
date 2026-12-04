@@ -24,7 +24,7 @@ function getEffectiveSecret(configuredSecret?: string): string {
   return ephemeralDevSecret;
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
+function bytesToHex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
     out += bytes[i].toString(16).padStart(2, '0');
@@ -32,7 +32,7 @@ export function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-export function hexToBytes(hex: string): Uint8Array | null {
+function hexToBytes(hex: string): Uint8Array | null {
   if (!hex || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
     return null;
   }
@@ -43,7 +43,7 @@ export function hexToBytes(hex: string): Uint8Array | null {
   return out;
 }
 
-export function bytesToBase64Url(bytes: Uint8Array): string {
+function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
@@ -51,7 +51,7 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-export function base64UrlToBytes(input: string): Uint8Array | null {
+function base64UrlToBytes(input: string): Uint8Array | null {
   try {
     const padded = input.replace(/-/g, '+').replace(/_/g, '/') +
       '==='.slice((input.length + 3) % 4);
@@ -85,7 +85,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) {
@@ -224,7 +224,7 @@ export async function verifyWhatsappSignature(
   appSecret: string | undefined
 ): Promise<boolean> {
   const secret = appSecret?.trim();
-  if (!secret) return true; // Optional in local dev; enforced whenever WHATSAPP_APP_SECRET is set
+  if (!secret) return false;
   if (!signatureHeader || !signatureHeader.startsWith('sha256=')) return false;
 
   const providedHex = signatureHeader.slice(7).trim();

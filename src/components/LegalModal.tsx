@@ -24,7 +24,7 @@ export function LegalModal({
       title="Centro Legal de TuKiosco"
       titleId="legal-modal-title"
       closeLabel="Cerrar ventana legal"
-      maxWidthClass="max-w-3xl"
+      size="xl"
       headerExtra={
         <div className="flex items-center gap-1 rounded-lg bg-muted p-1">
           <button
@@ -52,7 +52,7 @@ export function LegalModal({
         </div>
       }
       footer={
-        <Button variant="primary" size="md" onClick={onClose}>
+        <Button variant="primary" size="sm" onClick={onClose}>
           Entendido
         </Button>
       }

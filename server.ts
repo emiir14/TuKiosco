@@ -48,12 +48,33 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 function serveBuiltStaticFile(distDir: string, reqUrl: string, res: http.ServerResponse): void {
-  const pathname = decodeURIComponent((reqUrl.split('?')[0] || '/'));
-  const safeRelative = path.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, '');
-  let targetFile = path.join(distDir, safeRelative === '/' ? 'index.html' : safeRelative);
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(reqUrl.split('?')[0] || '/');
+  } catch {
+    res.statusCode = 400;
+    res.end('Bad Request');
+    return;
+  }
+
+  if (pathname.includes('\0')) {
+    res.statusCode = 400;
+    res.end('Bad Request');
+    return;
+  }
+
+  const resolvedDist = path.resolve(distDir);
+  const relativePath = pathname.replace(/^\/+/, '');
+  let targetFile = path.resolve(resolvedDist, relativePath || 'index.html');
+
+  if (targetFile !== resolvedDist && !targetFile.startsWith(resolvedDist + path.sep)) {
+    res.statusCode = 403;
+    res.end('Forbidden');
+    return;
+  }
 
   if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
-    targetFile = path.join(distDir, 'index.html');
+    targetFile = path.resolve(resolvedDist, 'index.html');
   }
 
   if (!fs.existsSync(targetFile)) {
@@ -64,6 +85,8 @@ function serveBuiltStaticFile(distDir: string, reqUrl: string, res: http.ServerR
 
   const ext = path.extname(targetFile).toLowerCase();
   res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   fs.createReadStream(targetFile).pipe(res);
 }
 

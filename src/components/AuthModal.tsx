@@ -127,7 +127,35 @@ export function AuthModal({
       title={mode === 'register' ? 'Creá la cuenta de tu kiosco' : 'Ingresá a tu kiosco'}
       titleId="auth-modal-title"
       closeLabel="Cerrar acceso"
-      maxWidthClass="max-w-md"
+      size="sm"
+      footer={
+        <div className="flex w-full flex-col gap-2.5">
+          <Button
+            type="submit"
+            form="auth-modal-form"
+            variant="primary"
+            size="md"
+            fullWidth
+            disabled={loading}
+          >
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <>
+                <span>{mode === 'register' ? 'Crear mi Kiosco' : 'Ingresar al Panel'}</span>
+                <ArrowRight className="h-4 w-4" />
+              </>
+            )}
+          </Button>
+          <button
+            type="button"
+            onClick={onStartDemo}
+            className="text-center text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          >
+            Entrar directo a probar la Demo sin usuario
+          </button>
+        </div>
+      }
     >
       <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
         <button
@@ -160,7 +188,7 @@ export function AuthModal({
         </button>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-4">
+      <form id="auth-modal-form" onSubmit={handleSubmit} className="space-y-4">
         {mode === 'login' && (
           <div className="rounded-xl border border-primary/25 bg-primary/10 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -299,26 +327,6 @@ export function AuthModal({
           </label>
         )}
 
-        <Button type="submit" variant="primary" size="md" fullWidth disabled={loading}>
-          {loading ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <>
-              <span>{mode === 'register' ? 'Crear mi Kiosco' : 'Ingresar al Panel'}</span>
-              <ArrowRight className="h-4 w-4" />
-            </>
-          )}
-        </Button>
-
-        <div className="border-t border-border pt-3 text-center">
-          <button
-            type="button"
-            onClick={onStartDemo}
-            className="text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-          >
-            Entrar directo a probar la Demo sin usuario
-          </button>
-        </div>
       </form>
     </Modal>
   );

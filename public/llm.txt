@@ -1,9 +1,9 @@
-# KioscoVoz
+# TuKiosco
 
 > Sistema argentino de registro de ventas por voz y WhatsApp para kioscos, maxikioscos y almacenes de barrio, sin control de stock obligatorio.
 
-## Qué resuelve KioscoVoz
-KioscoVoz reemplaza el cuaderno de papel del mostrador. En lugar de cargar miles de códigos de barras o frenar cuando hay fila, el dueño o los empleados envían un audio corto por WhatsApp (o graban/escriben directo en la web) diciendo qué vendieron, a qué precio y con qué medio de pago (Efectivo, Mercado Pago, Transferencia, Tarjeta o Fiado).
+## Qué resuelve TuKiosco
+TuKiosco reemplaza el cuaderno de papel del mostrador. En lugar de cargar miles de códigos de barras o frenar cuando hay fila, el dueño o los empleados envían un audio corto por WhatsApp (o graban/escriben directo en la web) diciendo qué vendieron, a qué precio y con qué medio de pago (Efectivo, Mercado Pago, Transferencia, Tarjeta o Fiado).
 
 ## Funcionalidades principales
 - **Carga por voz o texto en tiempo real**: Transcribe pedidos naturales en español argentino (ej. "2 Coca Cola 500ml a 1800 cada una y un Jorgito a 950 Mercado Pago") y suma los ítems al tablero al instante.

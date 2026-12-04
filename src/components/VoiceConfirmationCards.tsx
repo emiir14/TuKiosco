@@ -536,9 +536,20 @@ export function GroqConsentModal({
       open={open}
       onClose={onDecline}
       title="Antes de dictar por primera vez"
+      subtitle="Autorizá el micrófono una sola vez para usar el anotador por voz."
       titleId="groq-consent-title"
       closeLabel="Cancelar"
-      maxWidthClass="max-w-md"
+      size="sm"
+      footer={
+        <>
+          <Button variant="secondary" size="sm" onClick={onDecline}>
+            Solo escribir por ahora
+          </Button>
+          <Button variant="primary" size="sm" onClick={onAccept}>
+            Entendido, habilitar micrófono
+          </Button>
+        </>
+      }
     >
       <div className="space-y-3.5 text-xs leading-relaxed text-muted-foreground">
         <AlertBanner tone="info">
@@ -559,14 +570,6 @@ export function GroqConsentModal({
           <strong className="font-mono-num text-foreground">{retentionDays} días</strong>) o
           exportar/borrar datos de un cliente desde Configuración.
         </p>
-        <div className="flex items-center justify-end gap-2 pt-2">
-          <Button variant="secondary" size="sm" onClick={onDecline}>
-            Solo escribir por ahora
-          </Button>
-          <Button variant="primary" size="sm" onClick={onAccept}>
-            Entendido, habilitar micrófono
-          </Button>
-        </div>
       </div>
     </Modal>
   );

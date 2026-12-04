@@ -1,21 +1,24 @@
-import { useEffect, useState, type MouseEvent } from 'react';
+import { Suspense, lazy, useEffect, useState, type MouseEvent } from 'react';
 import { AuthModal } from './components/AuthModal';
-import { DashboardApp } from './components/DashboardApp';
 import { LandingPage } from './components/LandingPage';
 import { LegalModal } from './components/LegalModal';
-import { LegalPage } from './components/LegalPage';
-import { NotFoundPage } from './components/NotFoundPage';
+
+const DashboardApp = lazy(() =>
+  import('./components/DashboardApp').then((m) => ({ default: m.DashboardApp }))
+);
+const LegalPage = lazy(() =>
+  import('./components/LegalPage').then((m) => ({ default: m.LegalPage }))
+);
+const NotFoundPage = lazy(() =>
+  import('./components/NotFoundPage').then((m) => ({ default: m.NotFoundPage }))
+);
 import {
-  applyFontScaleToDocument,
   applyThemeToDocument,
   getStoredDarkMode,
-  getStoredFontScale,
   getStoredTheme,
   setStoredDarkMode,
-  setStoredFontScale,
   setStoredTheme,
   startThemeTransition,
-  type FontScaleId,
   type ThemeId,
 } from './lib/themes';
 import { getVerticalByPath } from './lib/verticals';
@@ -36,7 +39,6 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [activeTheme, setActiveTheme] = useState<ThemeId>(() => getStoredTheme());
   const [darkMode, setDarkMode] = useState<boolean>(() => getStoredDarkMode());
-  const [fontScale, setFontScale] = useState<FontScaleId>(() => getStoredFontScale());
   const [pathname, setPathname] = useState(() => window.location.pathname || '/');
   const [authModal, setAuthModal] = useState<{
     open: boolean;
@@ -48,20 +50,10 @@ export default function App() {
     tab: 'terms' | 'privacy';
   }>({ open: false, tab: 'terms' });
 
-  // Global Theme & Light/Dark mode + Font scale
+  // Global Theme & Light/Dark mode
   useEffect(() => {
     applyThemeToDocument(activeTheme, darkMode);
   }, [activeTheme, darkMode]);
-
-  useEffect(() => {
-    applyFontScaleToDocument(fontScale);
-  }, [fontScale]);
-
-  function handleChangeFontScale(nextScale: FontScaleId) {
-    setStoredFontScale(nextScale);
-    applyFontScaleToDocument(nextScale);
-    setFontScale(nextScale);
-  }
 
   function handleSelectTheme(
     nextTheme: ThemeId,
@@ -187,37 +179,47 @@ export default function App() {
   return (
     <>
       {session ? (
-        <DashboardApp
-          session={session}
-          darkMode={darkMode}
-          activeTheme={activeTheme}
-          fontScale={fontScale}
-          onChangeFontScale={handleChangeFontScale}
-          onToggleTheme={handleToggleDarkMode}
-          onSelectTheme={handleSelectTheme}
-          onSessionChange={setSession}
-          onLogout={() => {
-            setSession(null);
-            navigateTo('/');
-          }}
-          onOpenLegal={(tab) => setLegalModal({ open: true, tab })}
-        />
+        <Suspense
+          fallback={
+            <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+              Cargando tablero...
+            </div>
+          }
+        >
+          <DashboardApp
+            session={session}
+            darkMode={darkMode}
+            activeTheme={activeTheme}
+            onToggleTheme={handleToggleDarkMode}
+            onSelectTheme={handleSelectTheme}
+            onSessionChange={setSession}
+            onLogout={() => {
+              setSession(null);
+              navigateTo('/');
+            }}
+            onOpenLegal={(tab) => setLegalModal({ open: true, tab })}
+          />
+        </Suspense>
       ) : isLegalPage ? (
-        <LegalPage
-          tab={normalizedPath === '/privacidad' ? 'privacy' : 'terms'}
-          darkMode={darkMode}
-          onToggleTheme={handleToggleDarkMode}
-          onNavigate={(to) => navigateTo(to)}
-          onStartDemo={handleStartDemo}
-        />
+        <Suspense fallback={<div className="min-h-screen bg-background" />}>
+          <LegalPage
+            tab={normalizedPath === '/privacidad' ? 'privacy' : 'terms'}
+            darkMode={darkMode}
+            onToggleTheme={handleToggleDarkMode}
+            onNavigate={(to) => navigateTo(to)}
+            onStartDemo={handleStartDemo}
+          />
+        </Suspense>
       ) : isNotFound ? (
-        <NotFoundPage
-          path={normalizedPath}
-          darkMode={darkMode}
-          onToggleTheme={handleToggleDarkMode}
-          onNavigate={(to) => navigateTo(to)}
-          onStartDemo={handleStartDemo}
-        />
+        <Suspense fallback={<div className="min-h-screen bg-background" />}>
+          <NotFoundPage
+            path={normalizedPath}
+            darkMode={darkMode}
+            onToggleTheme={handleToggleDarkMode}
+            onNavigate={(to) => navigateTo(to)}
+            onStartDemo={handleStartDemo}
+          />
+        </Suspense>
       ) : (
         <LandingPage
           vertical={activeVertical}

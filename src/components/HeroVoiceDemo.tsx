@@ -51,6 +51,10 @@ export function HeroVoiceDemo({
           <img
             src={heroKioscoImg}
             alt="Kiosquero argentino detrás del mostrador mostrando la app TuKiosco en su celular"
+            width={1376}
+            height={768}
+            decoding="async"
+            fetchPriority="high"
             referrerPolicy="no-referrer"
             onError={() => setHeroImgFailed(true)}
             className="h-full w-full object-cover object-center"

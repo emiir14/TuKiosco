@@ -22,7 +22,6 @@ import {
   type TimeRangePreset,
 } from '../lib/analytics';
 import { canDeleteSaleItem, canEditSaleItem } from '../lib/permissions';
-import { exportSalesToExcel } from '../utils/excelExport';
 import { Button } from './ui/Button';
 import { CompactFilterBar } from './ui/CompactFilterBar';
 import { Badge, Card, Input, Select } from './ui/Surface';
@@ -101,6 +100,18 @@ export function SalesTablesView({
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<string>('ALL');
   const [activeSection, setActiveSection] = useState<LedgerSectionFilter>('all');
+  const [exportingExcel, setExportingExcel] = useState(false);
+
+  async function handleDownloadExcel() {
+    if (filteredItems.length === 0 || exportingExcel) return;
+    setExportingExcel(true);
+    try {
+      const { exportSalesToExcel } = await import('../utils/excelExport');
+      exportSalesToExcel(filteredItems, tenantName);
+    } finally {
+      setExportingExcel(false);
+    }
+  }
 
   const periodLabel = useMemo(() => {
     if (periodPreset === 'all') return 'Todo';
@@ -184,11 +195,11 @@ export function SalesTablesView({
           <Button
             variant="primary"
             size="sm"
-            onClick={() => exportSalesToExcel(filteredItems, tenantName)}
-            disabled={filteredItems.length === 0}
+            onClick={() => void handleDownloadExcel()}
+            disabled={filteredItems.length === 0 || exportingExcel}
           >
             <Download className="h-3.5 w-3.5" />
-            <span>Excel ({filteredItems.length})</span>
+            <span>{exportingExcel ? 'Generando...' : `Excel (${filteredItems.length})`}</span>
           </Button>
         </div>
 
