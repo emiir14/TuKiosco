@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tukiosco",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-01-15",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/robots.txt", "/sitemap.xml", "/llm.txt", "/llms.txt"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tukiosco-db",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ],
+  "vars": {
+    "SUPPORT_WHATSAPP_PHONE": "5491100000000",
+    "SUPPORT_EMAIL": "emirderespaldo@gmail.com"
+  }
+}

@@ -1,0 +1,24 @@
+# KioscoVoz
+
+> Sistema argentino de registro de ventas por voz y WhatsApp para kioscos, maxikioscos y almacenes de barrio, sin control de stock obligatorio.
+
+## Qué resuelve KioscoVoz
+KioscoVoz reemplaza el cuaderno de papel del mostrador. En lugar de cargar miles de códigos de barras o frenar cuando hay fila, el dueño o los empleados envían un audio corto por WhatsApp (o graban/escriben directo en la web) diciendo qué vendieron, a qué precio y con qué medio de pago (Efectivo, Mercado Pago, Transferencia, Tarjeta o Fiado).
+
+## Funcionalidades principales
+- **Carga por voz o texto en tiempo real**: Transcribe pedidos naturales en español argentino (ej. "2 Coca Cola 500ml a 1800 cada una y un Jorgito a 950 Mercado Pago") y suma los ítems al tablero al instante.
+- **Sin control de stock**: Pensado para arrancar en 1 minuto sin cargar listas previas de miles de golosinas.
+- **WhatsApp silencioso**: El comercio envía audios al número vinculado y el sistema registra la venta sin responder mensajes en el chat.
+- **Historial de productos frecuentes (1 clic)**: Botones automáticos con lo que más sale en el mostrador para anotar ventas repetidas en un toque.
+- **Perfiles Dueño y Cajero (Operador) con candado de 1 hora**: El dueño crea cuentas para sus empleados desde su panel. Cada cajero solo puede corregir sus errores durante los primeros 60 minutos; después los registros quedan bloqueados contra cambios o borrados.
+- **Cierre de caja y descarga en Excel (.xlsx)**: Totales del día, desglose por medio de pago, ranking de lo más vendido y planilla descargable lista para el contador.
+- **Facturación ARCA (Próximamente)**: Módulo en preparación para emitir comprobantes electrónicos conectados con ARCA (ex AFIP).
+
+## URLs públicas
+- Inicio (Kioscos): /
+- Sistema sin stock para maxikioscos: /maxikioscos
+- Control de caja para despensas de barrio: /despensas
+- Anotar ventas por voz para polirrubros: /polirrubros
+- Demo interactiva en vivo: /demo
+- Términos y Condiciones: /terminos
+- Política de Privacidad: /privacidad

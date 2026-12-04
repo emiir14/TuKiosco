@@ -1,0 +1,2030 @@
+/// <reference types="@cloudflare/workers-types" />
+
+import type {
+  AppNotification,
+  ArcaWaitlistEntry,
+  KioscoVoiceConfig,
+  NotificationCategory,
+  NotificationTargetTab,
+  ParsedSaleDraft,
+  PaymentMethod,
+  ProductCategory,
+  ReferralRecord,
+  SaleEntryType,
+  SaleItem,
+  SaleSource,
+  SubscriptionStatus,
+  SupportTicket,
+  TenantProfile,
+  UserRole,
+  VoiceOperationType,
+  VoiceUsageSummary,
+} from '../src/types';
+import {
+  DEFAULT_KIOSCO_VOICE_CONFIG,
+  normalizeClientDictated,
+  normalizeClientKey,
+} from '../src/lib/voicePostprocess';
+import {
+  formatEnvaseReturnedNotification,
+  formatFiadoSettledNotification,
+  formatSaleNotification,
+  validateOwnerUserMutation,
+  type OwnerUserMutationPatch,
+} from '../src/lib/notifications';
+import {
+  normalizePhoneDigits,
+  phonesMatch,
+  resolveWhatsappSender,
+} from '../src/lib/whatsappRouting';
+import { hashPassword, randomHex } from './crypto';
+import {
+  buildDemoSeedData,
+  DEMO_TENANT_ID,
+  type StoredProfile,
+  type StoredTenant,
+} from './demoSeed';
+
+export { DEMO_OPERATOR_ID, DEMO_OWNER_ID, DEMO_TENANT_ID, TEST_USER_ID, type StoredProfile, type StoredTenant } from './demoSeed';
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS tenants (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    owner_email TEXT NOT NULL UNIQUE,
+    whatsapp_phone TEXT NOT NULL DEFAULT '+54 9 11 0000-0000',
+    webhook_token TEXT NOT NULL UNIQUE,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    subscription_status TEXT NOT NULL DEFAULT 'active' CHECK (subscription_status IN ('active', 'paused')),
+    paused_at TEXT,
+    referral_code TEXT UNIQUE,
+    referred_by_tenant_id TEXT,
+    referral_bonus_months INTEGER NOT NULL DEFAULT 0,
+    whatsapp_activated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    full_name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'operador')),
+    active INTEGER NOT NULL DEFAULT 1,
+    whatsapp_phone TEXT,
+    shift_start TEXT,
+    shift_end TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (tenant_id, email)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_profiles_email ON profiles (lower(email))`,
+  `CREATE INDEX IF NOT EXISTS idx_profiles_tenant ON profiles (tenant_id)`,
+  `CREATE TABLE IF NOT EXISTS sales_items (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    created_by_profile_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+    created_by_name TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Varios',
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price REAL NOT NULL CHECK (unit_price >= 0),
+    total_price REAL NOT NULL CHECK (total_price >= 0),
+    payment_method TEXT NOT NULL DEFAULT 'Efectivo',
+    source TEXT NOT NULL CHECK (source IN ('whatsapp_audio', 'whatsapp_texto', 'web_audio', 'web_texto', 'manual')),
+    entry_type TEXT NOT NULL DEFAULT 'sale' CHECK (entry_type IN ('sale', 'expense', 'envase_cliente', 'cobro_fiado', 'devolucion_envases', 'compra')),
+    operation_type TEXT,
+    customer_name TEXT,
+    customer_key TEXT,
+    supplier_name TEXT,
+    comprobante TEXT,
+    envase_tipo TEXT,
+    fiado_paid INTEGER NOT NULL DEFAULT 0,
+    fiado_paid_method TEXT,
+    fiado_settled_at TEXT,
+    envase_returned INTEGER NOT NULL DEFAULT 0,
+    envase_returned_at TEXT,
+    edit_count INTEGER NOT NULL DEFAULT 0,
+    previous_total_price REAL,
+    last_edited_by_name TEXT,
+    last_edited_by_role TEXT,
+    raw_transcript TEXT,
+    voice_model TEXT,
+    voice_audio_seconds REAL,
+    voice_latency_ms INTEGER,
+    voice_estimated_cost_usd REAL,
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sales_tenant_created ON sales_items (tenant_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sales_tenant_customer ON sales_items (tenant_id, customer_key)`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    category TEXT NOT NULL CHECK (category IN ('sale', 'supplier', 'fiado', 'team', 'alert')),
+    read INTEGER NOT NULL DEFAULT 0,
+    target_tab TEXT NOT NULL,
+    amount_label TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_tenant_created ON notifications (tenant_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS referrals (
+    id TEXT PRIMARY KEY,
+    referrer_tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    referred_tenant_id TEXT NOT NULL,
+    referred_kiosco_name TEXT NOT NULL,
+    referred_whatsapp_phone TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending_whatsapp', 'rewarded')),
+    created_at TEXT NOT NULL,
+    rewarded_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals (referrer_tenant_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS arca_waitlist (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    cuit TEXT NOT NULL,
+    condicion_iva TEXT NOT NULL,
+    punto_venta INTEGER NOT NULL,
+    contact_email TEXT NOT NULL,
+    submitted_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS support_tickets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_name TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    sender_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS tenant_voice_configs (
+    tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS tenant_voice_usages (
+    tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+    usage_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS processed_idempotency (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    idempotency_key TEXT NOT NULL,
+    sale_ids_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, idempotency_key)
+  )`,
+];
+
+const bootstrappedDbs = new WeakSet<object>();
+
+export async function ensureDbReady(db: D1Database): Promise<void> {
+  if (bootstrappedDbs.has(db)) return;
+
+  try {
+    await db.prepare('SELECT 1 FROM tenants LIMIT 1').first();
+  } catch {
+    await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+  }
+
+  const existingDemo = await db
+    .prepare('SELECT id FROM tenants WHERE id = ?')
+    .bind(DEMO_TENANT_ID)
+    .first<{ id: string }>();
+
+  if (!existingDemo) {
+    await seedDemoIntoDb(db);
+  }
+
+  bootstrappedDbs.add(db);
+}
+
+async function seedDemoIntoDb(db: D1Database): Promise<void> {
+  const seed = await buildDemoSeedData();
+  const stmts: D1PreparedStatement[] = [];
+
+  stmts.push(
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO tenants (
+          id, name, owner_email, whatsapp_phone, webhook_token, is_demo,
+          subscription_status, paused_at, referral_code, referred_by_tenant_id,
+          referral_bonus_months, whatsapp_activated, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        seed.tenant.id,
+        seed.tenant.name,
+        seed.tenant.ownerEmail,
+        seed.tenant.whatsappPhone,
+        seed.tenant.webhookToken,
+        1,
+        seed.tenant.subscriptionStatus || 'active',
+        seed.tenant.pausedAt || null,
+        seed.tenant.referralCode || 'ELSOL-1MES',
+        seed.tenant.referredByTenantId || null,
+        seed.tenant.referralBonusMonths || 1,
+        seed.tenant.whatsappActivated ? 1 : 0,
+        seed.tenant.createdAt
+      )
+  );
+
+  for (const p of seed.profiles) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO profiles (
+            id, tenant_id, full_name, email, password_hash, role, active,
+            whatsapp_phone, shift_start, shift_end, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          p.id,
+          p.tenantId,
+          p.fullName,
+          p.email,
+          p.passwordHash,
+          p.role,
+          p.active ? 1 : 0,
+          p.whatsappPhone || null,
+          p.shiftStart || null,
+          p.shiftEnd || null,
+          p.createdAt
+        )
+    );
+  }
+
+  for (const s of seed.sales) {
+    stmts.push(buildInsertSaleStatement(db, s));
+  }
+
+  for (const n of seed.notifications) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO notifications (
+            id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          n.id,
+          n.tenantId,
+          n.title,
+          n.body,
+          n.category,
+          n.read ? 1 : 0,
+          n.targetTab,
+          n.amountLabel || null,
+          n.createdAt
+        )
+    );
+  }
+
+  for (const r of seed.referrals) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO referrals (
+            id, referrer_tenant_id, referred_tenant_id, referred_kiosco_name,
+            referred_whatsapp_phone, status, created_at, rewarded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          r.id,
+          r.referrerTenantId,
+          r.referredTenantId,
+          r.referredKioscoName,
+          r.referredWhatsappPhone,
+          r.status,
+          r.createdAt,
+          r.rewardedAt || null
+        )
+    );
+  }
+
+  await db.batch(stmts);
+}
+
+export async function ensureDemoDatesFresh(db: D1Database): Promise<void> {
+  await ensureDbReady(db);
+  const nowCheck = new Date();
+  const rows = await db
+    .prepare(
+      `SELECT created_at FROM sales_items WHERE tenant_id = ? AND id LIKE 'sale-demo-%'`
+    )
+    .bind(DEMO_TENANT_ID)
+    .all<{ created_at: string }>();
+
+  const hasTodayDemoSale = (rows.results || []).some((row) => {
+    const d = new Date(row.created_at);
+    return (
+      d.getFullYear() === nowCheck.getFullYear() &&
+      d.getMonth() === nowCheck.getMonth() &&
+      d.getDate() === nowCheck.getDate()
+    );
+  });
+  if (hasTodayDemoSale) return;
+
+  const seed = await buildDemoSeedData();
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(`DELETE FROM sales_items WHERE tenant_id = ? AND id LIKE 'sale-demo-%'`)
+      .bind(DEMO_TENANT_ID),
+    db
+      .prepare(`DELETE FROM notifications WHERE tenant_id = ? AND id LIKE 'notif-demo-%'`)
+      .bind(DEMO_TENANT_ID),
+  ];
+  for (const s of seed.sales) {
+    stmts.push(buildInsertSaleStatement(db, s));
+  }
+  for (const n of seed.notifications) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO notifications (
+            id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          n.id,
+          n.tenantId,
+          n.title,
+          n.body,
+          n.category,
+          n.read ? 1 : 0,
+          n.targetTab,
+          n.amountLabel || null,
+          n.createdAt
+        )
+    );
+  }
+  await db.batch(stmts);
+}
+
+function mapTenantRow(row: Record<string, unknown>): StoredTenant {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    ownerEmail: String(row.owner_email),
+    whatsappPhone: String(row.whatsapp_phone || '+54 9 11 0000-0000'),
+    webhookToken: String(row.webhook_token),
+    isDemo: Boolean(row.is_demo),
+    subscriptionStatus: (row.subscription_status as SubscriptionStatus) || 'active',
+    ...(row.paused_at ? { pausedAt: String(row.paused_at) } : {}),
+    ...(row.referral_code ? { referralCode: String(row.referral_code) } : {}),
+    ...(row.referred_by_tenant_id
+      ? { referredByTenantId: String(row.referred_by_tenant_id) }
+      : {}),
+    referralBonusMonths: Number(row.referral_bonus_months || 0),
+    whatsappActivated: Boolean(row.whatsapp_activated),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapProfileRow(row: Record<string, unknown>): StoredProfile {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    fullName: String(row.full_name),
+    email: String(row.email),
+    passwordHash: String(row.password_hash),
+    role: row.role as UserRole,
+    active: Boolean(row.active),
+    ...(row.whatsapp_phone ? { whatsappPhone: String(row.whatsapp_phone) } : {}),
+    ...(row.shift_start ? { shiftStart: String(row.shift_start) } : {}),
+    ...(row.shift_end ? { shiftEnd: String(row.shift_end) } : {}),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapSaleRow(row: Record<string, unknown>): SaleItem {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    createdByProfileId: String(row.created_by_profile_id || ''),
+    createdByName: String(row.created_by_name),
+    productName: String(row.product_name),
+    category: (row.category as ProductCategory) || 'Varios',
+    quantity: Number(row.quantity),
+    unitPrice: Number(row.unit_price),
+    totalPrice: Number(row.total_price),
+    paymentMethod: (row.payment_method as PaymentMethod) || 'Efectivo',
+    source: row.source as SaleSource,
+    entryType: (row.entry_type as SaleEntryType) || 'sale',
+    ...(row.operation_type
+      ? { operationType: row.operation_type as VoiceOperationType }
+      : {}),
+    ...(row.customer_name ? { customerName: String(row.customer_name) } : {}),
+    ...(row.customer_key ? { customerKey: String(row.customer_key) } : {}),
+    ...(row.supplier_name ? { supplierName: String(row.supplier_name) } : {}),
+    ...(row.comprobante ? { comprobante: String(row.comprobante) } : {}),
+    ...(row.envase_tipo ? { envaseTipo: String(row.envase_tipo) } : {}),
+    ...(row.fiado_paid ? { fiadoPaid: true } : {}),
+    ...(row.fiado_paid_method
+      ? {
+          fiadoPaidMethod: row.fiado_paid_method as Exclude<PaymentMethod, 'Fiado'>,
+        }
+      : {}),
+    ...(row.fiado_settled_at ? { fiadoSettledAt: String(row.fiado_settled_at) } : {}),
+    ...(row.envase_returned ? { envaseReturned: true } : {}),
+    ...(row.envase_returned_at
+      ? { envaseReturnedAt: String(row.envase_returned_at) }
+      : {}),
+    ...(Number(row.edit_count || 0) > 0 ? { editCount: Number(row.edit_count) } : {}),
+    ...(row.previous_total_price !== null && row.previous_total_price !== undefined
+      ? { previousTotalPrice: Number(row.previous_total_price) }
+      : {}),
+    ...(row.last_edited_by_name
+      ? { lastEditedByName: String(row.last_edited_by_name) }
+      : {}),
+    ...(row.last_edited_by_role
+      ? { lastEditedByRole: row.last_edited_by_role as UserRole }
+      : {}),
+    ...(row.raw_transcript ? { rawTranscript: String(row.raw_transcript) } : {}),
+    ...(row.voice_model ? { voiceModel: String(row.voice_model) } : {}),
+    ...(row.voice_audio_seconds !== null && row.voice_audio_seconds !== undefined
+      ? { voiceAudioSeconds: Number(row.voice_audio_seconds) }
+      : {}),
+    ...(row.voice_latency_ms !== null && row.voice_latency_ms !== undefined
+      ? { voiceLatencyMs: Number(row.voice_latency_ms) }
+      : {}),
+    ...(row.voice_estimated_cost_usd !== null &&
+    row.voice_estimated_cost_usd !== undefined
+      ? { voiceEstimatedCostUsd: Number(row.voice_estimated_cost_usd) }
+      : {}),
+    ...(row.idempotency_key ? { idempotencyKey: String(row.idempotency_key) } : {}),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapNotificationRow(row: Record<string, unknown>): AppNotification {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    title: String(row.title),
+    body: String(row.body),
+    category: row.category as NotificationCategory,
+    read: Boolean(row.read),
+    targetTab: row.target_tab as NotificationTargetTab,
+    ...(row.amount_label ? { amountLabel: String(row.amount_label) } : {}),
+    createdAt: String(row.created_at),
+  };
+}
+
+function buildInsertSaleStatement(db: D1Database, item: SaleItem): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO sales_items (
+        id, tenant_id, created_by_profile_id, created_by_name, product_name, category,
+        quantity, unit_price, total_price, payment_method, source, entry_type,
+        operation_type, customer_name, customer_key, supplier_name, comprobante,
+        envase_tipo, fiado_paid, fiado_paid_method, fiado_settled_at,
+        envase_returned, envase_returned_at, edit_count, previous_total_price,
+        last_edited_by_name, last_edited_by_role, raw_transcript, voice_model,
+        voice_audio_seconds, voice_latency_ms, voice_estimated_cost_usd,
+        idempotency_key, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      item.id,
+      item.tenantId,
+      item.createdByProfileId || null,
+      item.createdByName,
+      item.productName,
+      item.category,
+      item.quantity,
+      item.unitPrice,
+      item.totalPrice,
+      item.paymentMethod,
+      item.source,
+      item.entryType || 'sale',
+      item.operationType || null,
+      item.customerName || null,
+      item.customerKey || null,
+      item.supplierName || null,
+      item.comprobante || null,
+      item.envaseTipo || null,
+      item.fiadoPaid ? 1 : 0,
+      item.fiadoPaidMethod || null,
+      item.fiadoSettledAt || null,
+      item.envaseReturned ? 1 : 0,
+      item.envaseReturnedAt || null,
+      item.editCount || 0,
+      item.previousTotalPrice ?? null,
+      item.lastEditedByName || null,
+      item.lastEditedByRole || null,
+      item.rawTranscript || null,
+      item.voiceModel || null,
+      item.voiceAudioSeconds ?? null,
+      item.voiceLatencyMs ?? null,
+      item.voiceEstimatedCostUsd ?? null,
+      item.idempotencyKey || null,
+      item.createdAt,
+      item.updatedAt
+    );
+}
+
+function generateReferralCode(kioscoName: string): string {
+  const clean = kioscoName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 6);
+  const suffix = randomHex(2).toUpperCase();
+  return `${clean || 'KIOSCO'}-${suffix}`;
+}
+
+export function sanitizeProfile(profile: StoredProfile): TenantProfile {
+  const { passwordHash: _ph, ...rest } = profile;
+  return rest;
+}
+
+export async function getTenantById(
+  db: D1Database,
+  tenantId: string
+): Promise<StoredTenant | undefined> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT * FROM tenants WHERE id = ?')
+    .bind(tenantId)
+    .first<Record<string, unknown>>();
+  return row ? mapTenantRow(row) : undefined;
+}
+
+export async function getTenantByWebhookToken(
+  db: D1Database,
+  token: string
+): Promise<StoredTenant | undefined> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT * FROM tenants WHERE webhook_token = ?')
+    .bind(token)
+    .first<Record<string, unknown>>();
+  return row ? mapTenantRow(row) : undefined;
+}
+
+export async function getProfileById(
+  db: D1Database,
+  profileId: string
+): Promise<StoredProfile | undefined> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT * FROM profiles WHERE id = ?')
+    .bind(profileId)
+    .first<Record<string, unknown>>();
+  return row ? mapProfileRow(row) : undefined;
+}
+
+export async function getProfilesForTenant(
+  db: D1Database,
+  tenantId: string
+): Promise<TenantProfile[]> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare('SELECT * FROM profiles WHERE tenant_id = ? ORDER BY created_at ASC')
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  return (res.results || []).map((row) => sanitizeProfile(mapProfileRow(row)));
+}
+
+export async function findProfileByEmail(
+  db: D1Database,
+  email: string
+): Promise<StoredProfile | undefined> {
+  await ensureDbReady(db);
+  const normalized = email.trim().toLowerCase();
+  const row = await db
+    .prepare('SELECT * FROM profiles WHERE lower(email) = ? LIMIT 1')
+    .bind(normalized)
+    .first<Record<string, unknown>>();
+  return row ? mapProfileRow(row) : undefined;
+}
+
+async function getTenantByReferralCode(
+  db: D1Database,
+  code: string
+): Promise<StoredTenant | undefined> {
+  const normalized = code.trim().toUpperCase();
+  if (!normalized) return undefined;
+  const row = await db
+    .prepare('SELECT * FROM tenants WHERE upper(referral_code) = ? LIMIT 1')
+    .bind(normalized)
+    .first<Record<string, unknown>>();
+  return row ? mapTenantRow(row) : undefined;
+}
+
+export async function isWhatsappPhoneTaken(
+  db: D1Database,
+  phone: string,
+  excludeProfileId?: string,
+  allowOwnTenantId?: string
+): Promise<boolean> {
+  if (normalizePhoneDigits(phone).length < 7) return false;
+  const [profilesRes, tenantsRes] = await db.batch([
+    db.prepare(
+      'SELECT id, whatsapp_phone FROM profiles WHERE active = 1 AND whatsapp_phone IS NOT NULL'
+    ),
+    db.prepare('SELECT id, whatsapp_phone FROM tenants'),
+  ]);
+
+  const takenByProfile = ((profilesRes.results || []) as Array<Record<string, unknown>>).some(
+    (p) =>
+      String(p.id) !== excludeProfileId &&
+      Boolean(p.whatsapp_phone) &&
+      phonesMatch(String(p.whatsapp_phone), phone)
+  );
+  if (takenByProfile) return true;
+
+  return ((tenantsRes.results || []) as Array<Record<string, unknown>>).some(
+    (t) =>
+      String(t.id) !== allowOwnTenantId &&
+      phonesMatch(String(t.whatsapp_phone || ''), phone)
+  );
+}
+
+export async function resolveWhatsappSenderForWebhook(
+  db: D1Database,
+  fromPhone?: string,
+  tokenHeader?: string
+): Promise<{
+  tenant: StoredTenant;
+  profile: TenantProfile;
+  matchedBy: 'profile_phone' | 'tenant_phone' | 'webhook_token';
+} | null> {
+  await ensureDbReady(db);
+  const [tenantsRes, profilesRes] = await db.batch([
+    db.prepare('SELECT * FROM tenants'),
+    db.prepare('SELECT * FROM profiles'),
+  ]);
+  const tenants = ((tenantsRes.results || []) as Array<Record<string, unknown>>).map(
+    mapTenantRow
+  );
+  const profiles = ((profilesRes.results || []) as Array<Record<string, unknown>>).map(
+    mapProfileRow
+  );
+  const tokenTenant = tokenHeader
+    ? tenants.find((t) => t.webhookToken === tokenHeader)
+    : undefined;
+
+  const resolved = resolveWhatsappSender({
+    fromPhone,
+    tokenTenant,
+    tenants,
+    profiles,
+  });
+  if (!resolved) return null;
+  return {
+    tenant: resolved.tenant,
+    profile: sanitizeProfile(resolved.profile),
+    matchedBy: resolved.matchedBy,
+  };
+}
+
+export async function createTenantAndOwner(
+  db: D1Database,
+  input: {
+    kioscoName: string;
+    ownerName: string;
+    email: string;
+    password: string;
+    whatsappPhone: string;
+    referralCode?: string;
+  }
+): Promise<{ tenant: StoredTenant; profile: TenantProfile }> {
+  await ensureDbReady(db);
+  const normalizedEmail = input.email.trim().toLowerCase();
+  if (await findProfileByEmail(db, normalizedEmail)) {
+    throw new Error('EMAIL_EXISTS');
+  }
+
+  const tenantId = crypto.randomUUID();
+  const profileId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const referrer = input.referralCode
+    ? await getTenantByReferralCode(db, input.referralCode)
+    : undefined;
+
+  const tenant: StoredTenant = {
+    id: tenantId,
+    name: input.kioscoName.trim(),
+    ownerEmail: normalizedEmail,
+    whatsappPhone: input.whatsappPhone.trim() || '+54 9 11 0000-0000',
+    webhookToken: `kv_${randomHex(6)}`,
+    isDemo: false,
+    subscriptionStatus: 'active',
+    referralCode: generateReferralCode(input.kioscoName),
+    ...(referrer ? { referredByTenantId: referrer.id } : {}),
+    referralBonusMonths: 0,
+    whatsappActivated: false,
+    createdAt: nowIso,
+  };
+
+  const passwordHash = await hashPassword(input.password);
+  const profile: StoredProfile = {
+    id: profileId,
+    tenantId,
+    fullName: input.ownerName.trim(),
+    email: normalizedEmail,
+    passwordHash,
+    role: 'owner',
+    active: true,
+    whatsappPhone: tenant.whatsappPhone,
+    createdAt: nowIso,
+  };
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO tenants (
+          id, name, owner_email, whatsapp_phone, webhook_token, is_demo,
+          subscription_status, paused_at, referral_code, referred_by_tenant_id,
+          referral_bonus_months, whatsapp_activated, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        tenant.id,
+        tenant.name,
+        tenant.ownerEmail,
+        tenant.whatsappPhone,
+        tenant.webhookToken,
+        0,
+        'active',
+        null,
+        tenant.referralCode || null,
+        tenant.referredByTenantId || null,
+        0,
+        0,
+        nowIso
+      ),
+    db
+      .prepare(
+        `INSERT INTO profiles (
+          id, tenant_id, full_name, email, password_hash, role, active,
+          whatsapp_phone, shift_start, shift_end, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        profile.id,
+        profile.tenantId,
+        profile.fullName,
+        profile.email,
+        profile.passwordHash,
+        profile.role,
+        1,
+        profile.whatsappPhone || null,
+        null,
+        null,
+        nowIso
+      ),
+  ];
+
+  if (referrer) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO referrals (
+            id, referrer_tenant_id, referred_tenant_id, referred_kiosco_name,
+            referred_whatsapp_phone, status, created_at, rewarded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `ref_${crypto.randomUUID().slice(0, 8)}`,
+          referrer.id,
+          tenantId,
+          tenant.name,
+          tenant.whatsappPhone,
+          'pending_whatsapp',
+          nowIso,
+          null
+        )
+    );
+  }
+
+  await db.batch(stmts);
+  return { tenant, profile: sanitizeProfile(profile) };
+}
+
+export async function createSubProfile(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    fullName: string;
+    email: string;
+    password: string;
+    role: UserRole;
+    whatsappPhone?: string;
+    shiftStart?: string;
+    shiftEnd?: string;
+  }
+): Promise<TenantProfile> {
+  await ensureDbReady(db);
+  const normalizedEmail = input.email.trim().toLowerCase();
+  if (await findProfileByEmail(db, normalizedEmail)) {
+    throw new Error('EMAIL_EXISTS');
+  }
+
+  const cleanPhone = input.whatsappPhone?.trim() || '';
+  if (
+    cleanPhone &&
+    (await isWhatsappPhoneTaken(
+      db,
+      cleanPhone,
+      undefined,
+      input.role === 'owner' ? input.tenantId : undefined
+    ))
+  ) {
+    throw new Error('PHONE_EXISTS');
+  }
+
+  const profileId = crypto.randomUUID();
+  const passwordHash = await hashPassword(input.password);
+  const nowIso = new Date().toISOString();
+
+  const profile: StoredProfile = {
+    id: profileId,
+    tenantId: input.tenantId,
+    fullName: input.fullName.trim(),
+    email: normalizedEmail,
+    passwordHash,
+    role: input.role,
+    active: true,
+    ...(cleanPhone ? { whatsappPhone: cleanPhone } : {}),
+    ...(input.shiftStart?.trim() ? { shiftStart: input.shiftStart.trim() } : {}),
+    ...(input.shiftEnd?.trim() ? { shiftEnd: input.shiftEnd.trim() } : {}),
+    createdAt: nowIso,
+  };
+
+  await db
+    .prepare(
+      `INSERT INTO profiles (
+        id, tenant_id, full_name, email, password_hash, role, active,
+        whatsapp_phone, shift_start, shift_end, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      profile.id,
+      profile.tenantId,
+      profile.fullName,
+      profile.email,
+      profile.passwordHash,
+      profile.role,
+      1,
+      profile.whatsappPhone || null,
+      profile.shiftStart || null,
+      profile.shiftEnd || null,
+      profile.createdAt
+    )
+    .run();
+
+  return sanitizeProfile(profile);
+}
+
+export async function updateProfileByOwner(
+  db: D1Database,
+  actorId: string,
+  actorRole: UserRole,
+  profileId: string,
+  tenantId: string,
+  patch: OwnerUserMutationPatch
+): Promise<TenantProfile | null> {
+  await ensureDbReady(db);
+  const tenantProfilesRows = await db
+    .prepare('SELECT * FROM profiles WHERE tenant_id = ?')
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  const storedList = (tenantProfilesRows.results || []).map(mapProfileRow);
+  const existing = storedList.find((p) => p.id === profileId);
+  if (!existing) return null;
+
+  const validation = validateOwnerUserMutation({
+    actorId,
+    actorRole,
+    targetProfile: sanitizeProfile(existing),
+    allProfiles: storedList.map(sanitizeProfile),
+    patch,
+  });
+  if (!validation.ok) {
+    const err = new Error(validation.message);
+    err.name = validation.code;
+    throw err;
+  }
+
+  let nextPhone = existing.whatsappPhone;
+  const stmts: D1PreparedStatement[] = [];
+  if (patch.whatsappPhone !== undefined) {
+    const cleanPhone = patch.whatsappPhone.trim();
+    if (
+      cleanPhone &&
+      (await isWhatsappPhoneTaken(
+        db,
+        cleanPhone,
+        profileId,
+        (patch.role || existing.role) === 'owner' ? tenantId : undefined
+      ))
+    ) {
+      throw new Error('PHONE_EXISTS');
+    }
+    nextPhone = cleanPhone || undefined;
+    if ((patch.role || existing.role) === 'owner' && cleanPhone) {
+      const tenant = await getTenantById(db, tenantId);
+      if (tenant && !tenant.isDemo) {
+        stmts.push(
+          db
+            .prepare('UPDATE tenants SET whatsapp_phone = ? WHERE id = ?')
+            .bind(cleanPhone, tenantId)
+        );
+      }
+    }
+  }
+
+  const updated: StoredProfile = {
+    ...existing,
+    fullName:
+      patch.fullName !== undefined && patch.fullName.trim()
+        ? patch.fullName.trim()
+        : existing.fullName,
+    role:
+      patch.role === 'owner' || patch.role === 'operador'
+        ? patch.role
+        : existing.role,
+    active:
+      typeof patch.active === 'boolean' ? patch.active : existing.active,
+    whatsappPhone: nextPhone,
+    shiftStart:
+      patch.shiftStart !== undefined
+        ? patch.shiftStart.trim() || undefined
+        : existing.shiftStart,
+    shiftEnd:
+      patch.shiftEnd !== undefined
+        ? patch.shiftEnd.trim() || undefined
+        : existing.shiftEnd,
+  };
+
+  stmts.push(
+    db
+      .prepare(
+        `UPDATE profiles SET
+          full_name = ?, role = ?, active = ?, whatsapp_phone = ?, shift_start = ?, shift_end = ?
+        WHERE id = ? AND tenant_id = ?`
+      )
+      .bind(
+        updated.fullName,
+        updated.role,
+        updated.active ? 1 : 0,
+        updated.whatsappPhone || null,
+        updated.shiftStart || null,
+        updated.shiftEnd || null,
+        profileId,
+        tenantId
+      )
+  );
+
+  await db.batch(stmts);
+  return sanitizeProfile(updated);
+}
+
+export async function deleteProfileByOwner(
+  db: D1Database,
+  actorId: string,
+  actorRole: UserRole,
+  profileId: string,
+  tenantId: string
+): Promise<boolean> {
+  await ensureDbReady(db);
+  const tenantProfilesRows = await db
+    .prepare('SELECT * FROM profiles WHERE tenant_id = ?')
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  const storedList = (tenantProfilesRows.results || []).map(mapProfileRow);
+  const existing = storedList.find((p) => p.id === profileId);
+  if (!existing) return false;
+
+  const validation = validateOwnerUserMutation({
+    actorId,
+    actorRole,
+    targetProfile: sanitizeProfile(existing),
+    allProfiles: storedList.map(sanitizeProfile),
+    patch: { deleteRequested: true },
+  });
+  if (!validation.ok) {
+    const err = new Error(validation.message);
+    err.name = validation.code;
+    throw err;
+  }
+
+  await db
+    .prepare('DELETE FROM profiles WHERE id = ? AND tenant_id = ?')
+    .bind(profileId, tenantId)
+    .run();
+  return true;
+}
+
+export async function listNotificationsForTenant(
+  db: D1Database,
+  tenantId: string
+): Promise<AppNotification[]> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare(
+      'SELECT * FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100'
+    )
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  return (res.results || []).map(mapNotificationRow);
+}
+
+export async function createNotification(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    title: string;
+    body: string;
+    category: NotificationCategory;
+    targetTab: NotificationTargetTab;
+    amountLabel?: string;
+  }
+): Promise<AppNotification> {
+  await ensureDbReady(db);
+  const note: AppNotification = {
+    id: `notif_${crypto.randomUUID().slice(0, 10)}`,
+    tenantId: input.tenantId,
+    title: input.title,
+    body: input.body,
+    category: input.category,
+    read: false,
+    targetTab: input.targetTab,
+    ...(input.amountLabel ? { amountLabel: input.amountLabel } : {}),
+    createdAt: new Date().toISOString(),
+  };
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO notifications (
+          id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        note.id,
+        note.tenantId,
+        note.title,
+        note.body,
+        note.category,
+        0,
+        note.targetTab,
+        note.amountLabel || null,
+        note.createdAt
+      ),
+    db
+      .prepare(
+        `DELETE FROM notifications WHERE tenant_id = ? AND id NOT IN (
+          SELECT id FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100
+        )`
+      )
+      .bind(input.tenantId, input.tenantId),
+  ]);
+
+  return note;
+}
+
+export async function markNotificationRead(
+  db: D1Database,
+  notificationId: string,
+  tenantId: string
+): Promise<AppNotification | null> {
+  await ensureDbReady(db);
+  await db
+    .prepare('UPDATE notifications SET read = 1 WHERE id = ? AND tenant_id = ?')
+    .bind(notificationId, tenantId)
+    .run();
+  const row = await db
+    .prepare('SELECT * FROM notifications WHERE id = ? AND tenant_id = ?')
+    .bind(notificationId, tenantId)
+    .first<Record<string, unknown>>();
+  return row ? mapNotificationRow(row) : null;
+}
+
+export async function markAllNotificationsRead(
+  db: D1Database,
+  tenantId: string
+): Promise<number> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare('UPDATE notifications SET read = 1 WHERE tenant_id = ? AND read = 0')
+    .bind(tenantId)
+    .run();
+  return Number(res.meta?.changes || 0);
+}
+
+export async function listSalesForTenant(
+  db: D1Database,
+  tenantId: string
+): Promise<SaleItem[]> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare('SELECT * FROM sales_items WHERE tenant_id = ? ORDER BY created_at DESC')
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  return (res.results || []).map(mapSaleRow);
+}
+
+export async function getSaleById(
+  db: D1Database,
+  saleId: string,
+  tenantId: string
+): Promise<SaleItem | undefined> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT * FROM sales_items WHERE id = ? AND tenant_id = ?')
+    .bind(saleId, tenantId)
+    .first<Record<string, unknown>>();
+  return row ? mapSaleRow(row) : undefined;
+}
+
+export async function insertSalesItems(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    profileId: string;
+    profileName: string;
+    drafts: ParsedSaleDraft[];
+    source: SaleSource;
+    rawTranscript?: string;
+    idempotencyKey?: string;
+    voiceMeta?: {
+      model?: string;
+      audioSeconds?: number;
+      latencyMs?: number;
+      estimatedCostUsd?: number;
+    };
+  }
+): Promise<SaleItem[]> {
+  await ensureDbReady(db);
+
+  if (input.idempotencyKey) {
+    const existingIdem = await db
+      .prepare(
+        'SELECT sale_ids_json FROM processed_idempotency WHERE tenant_id = ? AND idempotency_key = ?'
+      )
+      .bind(input.tenantId, input.idempotencyKey)
+      .first<{ sale_ids_json: string }>();
+    if (existingIdem) {
+      try {
+        const ids = JSON.parse(existingIdem.sale_ids_json) as string[];
+        if (ids.length > 0) {
+          const allSales = await listSalesForTenant(db, input.tenantId);
+          return allSales.filter((s) => ids.includes(s.id));
+        }
+      } catch {
+        // Ignore corrupt JSON
+      }
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const created: SaleItem[] = input.drafts.map((d) => {
+    const cleanCustomer = d.customerName
+      ? normalizeClientDictated(d.customerName)
+      : undefined;
+    const customerKey = cleanCustomer
+      ? d.customerKey || normalizeClientKey(cleanCustomer)
+      : undefined;
+
+    return {
+      id: `sale_${crypto.randomUUID().slice(0, 10)}`,
+      tenantId: input.tenantId,
+      createdByProfileId: input.profileId,
+      createdByName: input.profileName,
+      productName: d.productName,
+      category: d.category,
+      quantity: d.quantity,
+      unitPrice: d.unitPrice,
+      totalPrice: Math.round(d.quantity * d.unitPrice * 100) / 100,
+      paymentMethod: d.paymentMethod,
+      source: input.source,
+      entryType: d.entryType || 'sale',
+      ...(d.operationType ? { operationType: d.operationType } : {}),
+      ...(cleanCustomer ? { customerName: cleanCustomer, customerKey } : {}),
+      ...(d.supplierName ? { supplierName: d.supplierName } : {}),
+      ...(d.comprobante ? { comprobante: d.comprobante } : {}),
+      ...(d.envaseTipo ? { envaseTipo: d.envaseTipo } : {}),
+      rawTranscript: d.rawTranscript || input.rawTranscript,
+      ...(input.voiceMeta?.model ? { voiceModel: input.voiceMeta.model } : {}),
+      ...(typeof input.voiceMeta?.audioSeconds === 'number'
+        ? { voiceAudioSeconds: input.voiceMeta.audioSeconds }
+        : {}),
+      ...(typeof input.voiceMeta?.latencyMs === 'number'
+        ? { voiceLatencyMs: input.voiceMeta.latencyMs }
+        : {}),
+      ...(typeof input.voiceMeta?.estimatedCostUsd === 'number'
+        ? { voiceEstimatedCostUsd: input.voiceMeta.estimatedCostUsd }
+        : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  });
+
+  const stmts: D1PreparedStatement[] = [];
+
+  // Settle open client envase loans FIFO for any devolucion_envases rows
+  const hasReturn = created.some(
+    (item) => item.entryType === 'devolucion_envases' && item.quantity > 0
+  );
+  if (hasReturn) {
+    const openRowsRes = await db
+      .prepare(
+        `SELECT * FROM sales_items
+         WHERE tenant_id = ? AND entry_type = 'envase_cliente' AND envase_returned = 0
+         ORDER BY created_at ASC`
+      )
+      .bind(input.tenantId)
+      .all<Record<string, unknown>>();
+    const openLoans = (openRowsRes.results || []).map(mapSaleRow);
+
+    for (const item of created) {
+      if (item.entryType !== 'devolucion_envases' || item.quantity <= 0) continue;
+      let remaining = item.quantity;
+      const targetKey = item.customerKey;
+      for (const loan of openLoans) {
+        if (remaining <= 0) break;
+        if (loan.envaseReturned || loan.quantity <= 0) continue;
+        const loanKey =
+          loan.customerKey || normalizeClientKey(loan.customerName || '');
+        if (targetKey && loanKey !== targetKey) continue;
+
+        if (loan.quantity <= remaining) {
+          remaining -= loan.quantity;
+          loan.envaseReturned = true;
+          stmts.push(
+            db
+              .prepare(
+                'UPDATE sales_items SET envase_returned = 1, envase_returned_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?'
+              )
+              .bind(nowIso, nowIso, loan.id, input.tenantId)
+          );
+        } else {
+          loan.quantity -= remaining;
+          remaining = 0;
+          stmts.push(
+            db
+              .prepare(
+                'UPDATE sales_items SET quantity = ?, updated_at = ? WHERE id = ? AND tenant_id = ?'
+              )
+              .bind(loan.quantity, nowIso, loan.id, input.tenantId)
+          );
+        }
+      }
+    }
+  }
+
+  for (const item of created) {
+    stmts.push(buildInsertSaleStatement(db, item));
+  }
+
+  if (input.idempotencyKey) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR REPLACE INTO processed_idempotency (
+            tenant_id, idempotency_key, sale_ids_json, created_at
+          ) VALUES (?, ?, ?, ?)`
+        )
+        .bind(
+          input.tenantId,
+          input.idempotencyKey,
+          JSON.stringify(created.map((c) => c.id)),
+          nowIso
+        )
+    );
+  }
+
+  await db.batch(stmts);
+
+  for (const item of created) {
+    const draft = formatSaleNotification(item);
+    await createNotification(db, {
+      tenantId: input.tenantId,
+      ...draft,
+    });
+  }
+
+  return created;
+}
+
+export async function updateSaleItem(
+  db: D1Database,
+  saleId: string,
+  tenantId: string,
+  patch: Partial<{
+    productName: string;
+    category: ProductCategory;
+    quantity: number;
+    unitPrice: number;
+    paymentMethod: PaymentMethod;
+    customerName: string;
+  }>,
+  editor?: { name: string; role: UserRole }
+): Promise<SaleItem | null> {
+  const existing = await getSaleById(db, saleId, tenantId);
+  if (!existing) return null;
+
+  const quantity =
+    typeof patch.quantity === 'number' && patch.quantity > 0
+      ? Math.round(patch.quantity)
+      : existing.quantity;
+  const unitPrice =
+    typeof patch.unitPrice === 'number' && patch.unitPrice >= 0
+      ? patch.unitPrice
+      : existing.unitPrice;
+  const nextPayment = patch.paymentMethod || existing.paymentMethod;
+  const nextCustomerName =
+    patch.customerName !== undefined
+      ? patch.customerName.trim()
+        ? normalizeClientDictated(patch.customerName)
+        : undefined
+      : existing.customerName;
+
+  const updated: SaleItem = {
+    ...existing,
+    productName: patch.productName?.trim() || existing.productName,
+    category: patch.category || existing.category,
+    quantity,
+    unitPrice,
+    totalPrice: Math.round(quantity * unitPrice * 100) / 100,
+    paymentMethod: nextPayment,
+    customerName: nextCustomerName,
+    customerKey: nextCustomerName ? normalizeClientKey(nextCustomerName) : undefined,
+    editCount: (existing.editCount || 0) + 1,
+    previousTotalPrice: existing.totalPrice,
+    ...(editor ? { lastEditedByName: editor.name, lastEditedByRole: editor.role } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+
+  await db
+    .prepare(
+      `UPDATE sales_items SET
+        product_name = ?, category = ?, quantity = ?, unit_price = ?, total_price = ?,
+        payment_method = ?, customer_name = ?, customer_key = ?, edit_count = ?,
+        previous_total_price = ?, last_edited_by_name = ?, last_edited_by_role = ?, updated_at = ?
+       WHERE id = ? AND tenant_id = ?`
+    )
+    .bind(
+      updated.productName,
+      updated.category,
+      updated.quantity,
+      updated.unitPrice,
+      updated.totalPrice,
+      updated.paymentMethod,
+      updated.customerName || null,
+      updated.customerKey || null,
+      updated.editCount || 1,
+      updated.previousTotalPrice ?? null,
+      updated.lastEditedByName || null,
+      updated.lastEditedByRole || null,
+      updated.updatedAt,
+      saleId,
+      tenantId
+    )
+    .run();
+
+  return updated;
+}
+
+export async function settleFiadoItem(
+  db: D1Database,
+  saleId: string,
+  tenantId: string,
+  paidMethod: Exclude<PaymentMethod, 'Fiado'>
+): Promise<SaleItem | null> {
+  const existing = await getSaleById(db, saleId, tenantId);
+  if (!existing) return null;
+
+  const nowIso = new Date().toISOString();
+  const updated: SaleItem = {
+    ...existing,
+    paymentMethod: paidMethod,
+    fiadoPaid: true,
+    fiadoPaidMethod: paidMethod,
+    fiadoSettledAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  await db
+    .prepare(
+      `UPDATE sales_items SET
+        payment_method = ?, fiado_paid = 1, fiado_paid_method = ?, fiado_settled_at = ?, updated_at = ?
+       WHERE id = ? AND tenant_id = ?`
+    )
+    .bind(paidMethod, paidMethod, nowIso, nowIso, saleId, tenantId)
+    .run();
+
+  const draft = formatFiadoSettledNotification(updated, paidMethod);
+  await createNotification(db, { tenantId, ...draft });
+
+  return updated;
+}
+
+export async function returnEnvaseItem(
+  db: D1Database,
+  saleId: string,
+  tenantId: string
+): Promise<SaleItem | null> {
+  const existing = await getSaleById(db, saleId, tenantId);
+  if (!existing) return null;
+
+  const nowIso = new Date().toISOString();
+  const updated: SaleItem = {
+    ...existing,
+    envaseReturned: true,
+    envaseReturnedAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  await db
+    .prepare(
+      `UPDATE sales_items SET envase_returned = 1, envase_returned_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?`
+    )
+    .bind(nowIso, nowIso, saleId, tenantId)
+    .run();
+
+  const draft = formatEnvaseReturnedNotification(updated);
+  await createNotification(db, { tenantId, ...draft });
+
+  return updated;
+}
+
+export async function deleteSaleItem(
+  db: D1Database,
+  saleId: string,
+  tenantId: string
+): Promise<boolean> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare('DELETE FROM sales_items WHERE id = ? AND tenant_id = ?')
+    .bind(saleId, tenantId)
+    .run();
+  return Number(res.meta?.changes || 0) > 0;
+}
+
+export async function undoConfirmedSaleWithinWindow(
+  db: D1Database,
+  saleId: string,
+  tenantId: string,
+  actorProfileId: string,
+  actorRole: UserRole
+): Promise<boolean> {
+  const item = await getSaleById(db, saleId, tenantId);
+  if (!item) return false;
+  const ageMs = Date.now() - Date.parse(item.createdAt);
+  const canUndo =
+    actorRole === 'owner' ||
+    (item.createdByProfileId === actorProfileId && ageMs <= 20_000);
+  if (!canUndo) return false;
+  return deleteSaleItem(db, saleId, tenantId);
+}
+
+export async function renameOrMergeFiadoCustomer(
+  db: D1Database,
+  tenantId: string,
+  oldCustomerKey: string,
+  targetDisplayName: string
+): Promise<number> {
+  const cleanTarget = normalizeClientDictated(targetDisplayName);
+  const nextKey = normalizeClientKey(cleanTarget);
+  const normalizedOldKey = normalizeClientKey(oldCustomerKey);
+  if (!cleanTarget || !nextKey || !normalizedOldKey) return 0;
+
+  const sales = await listSalesForTenant(db, tenantId);
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+  for (const item of sales) {
+    const currentKey =
+      item.customerKey || (item.customerName ? normalizeClientKey(item.customerName) : '');
+    if (currentKey && currentKey === normalizedOldKey) {
+      stmts.push(
+        db
+          .prepare(
+            'UPDATE sales_items SET customer_name = ?, customer_key = ?, updated_at = ? WHERE id = ? AND tenant_id = ?'
+          )
+          .bind(cleanTarget, nextKey, nowIso, item.id, tenantId)
+      );
+    }
+  }
+  if (stmts.length > 0) {
+    await db.batch(stmts);
+  }
+  return stmts.length;
+}
+
+export async function exportOrDeleteCustomerData(
+  db: D1Database,
+  tenantId: string,
+  customerKey: string,
+  deleteAfterExport: boolean
+): Promise<{ customerKey: string; records: SaleItem[]; deletedCount: number }> {
+  const targetKey = normalizeClientKey(customerKey);
+  const allSales = await listSalesForTenant(db, tenantId);
+  const records = allSales.filter((s) => {
+    const k = s.customerKey || (s.customerName ? normalizeClientKey(s.customerName) : '');
+    return k === targetKey;
+  });
+
+  let deletedCount = 0;
+  if (deleteAfterExport && records.length > 0) {
+    await db.batch(
+      records.map((r) =>
+        db
+          .prepare('DELETE FROM sales_items WHERE id = ? AND tenant_id = ?')
+          .bind(r.id, tenantId)
+      )
+    );
+    deletedCount = records.length;
+  }
+  return { customerKey: targetKey, records, deletedCount };
+}
+
+export async function saveArcaWaitlist(
+  db: D1Database,
+  tenantId: string,
+  entry: Omit<ArcaWaitlistEntry, 'submittedAt'>
+): Promise<ArcaWaitlistEntry> {
+  await ensureDbReady(db);
+  const record: ArcaWaitlistEntry = {
+    ...entry,
+    submittedAt: new Date().toISOString(),
+  };
+  await db
+    .prepare(
+      `INSERT INTO arca_waitlist (
+        id, tenant_id, cuit, condicion_iva, punto_venta, contact_email, submitted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      `arca_${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      record.cuit,
+      record.condicionIva,
+      record.puntoVenta,
+      record.contactEmail,
+      record.submittedAt
+    )
+    .run();
+  return record;
+}
+
+export async function getReferralsSummary(
+  db: D1Database,
+  tenantId: string
+): Promise<{
+  referralCode: string;
+  bonusMonths: number;
+  whatsappActivated: boolean;
+  wasReferred: boolean;
+  referrals: ReferralRecord[];
+}> {
+  const tenant = await getTenantById(db, tenantId);
+  const res = await db
+    .prepare(
+      'SELECT * FROM referrals WHERE referrer_tenant_id = ? ORDER BY created_at DESC'
+    )
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  const referrals: ReferralRecord[] = (res.results || []).map((r) => ({
+    id: String(r.id),
+    referrerTenantId: String(r.referrer_tenant_id),
+    referredTenantId: String(r.referred_tenant_id),
+    referredKioscoName: String(r.referred_kiosco_name),
+    referredWhatsappPhone: String(r.referred_whatsapp_phone),
+    status: r.status as 'pending_whatsapp' | 'rewarded',
+    createdAt: String(r.created_at),
+    ...(r.rewarded_at ? { rewardedAt: String(r.rewarded_at) } : {}),
+  }));
+
+  return {
+    referralCode: tenant?.referralCode || '',
+    bonusMonths: tenant?.referralBonusMonths || 0,
+    whatsappActivated: Boolean(tenant?.whatsappActivated),
+    wasReferred: Boolean(tenant?.referredByTenantId),
+    referrals,
+  };
+}
+
+export async function activateTenantWhatsappAndReward(
+  db: D1Database,
+  tenantId: string,
+  whatsappPhone?: string
+): Promise<{
+  tenant: StoredTenant | undefined;
+  rewardGranted: boolean;
+}> {
+  const tenant = await getTenantById(db, tenantId);
+  if (!tenant) return { tenant: undefined, rewardGranted: false };
+
+  const wasAlreadyActive = Boolean(tenant.whatsappActivated);
+  const nextPhone =
+    whatsappPhone && whatsappPhone.trim() ? whatsappPhone.trim() : tenant.whatsappPhone;
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        'UPDATE tenants SET whatsapp_activated = 1, whatsapp_phone = ? WHERE id = ?'
+      )
+      .bind(nextPhone, tenantId),
+  ];
+
+  let rewardGranted = false;
+  if (!wasAlreadyActive && tenant.referredByTenantId) {
+    const nowIso = new Date().toISOString();
+    const pendingRef = await db
+      .prepare(
+        `SELECT id FROM referrals WHERE referred_tenant_id = ? AND status = 'pending_whatsapp' LIMIT 1`
+      )
+      .bind(tenant.id)
+      .first<{ id: string }>();
+    if (pendingRef) {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE referrals SET status = 'rewarded', rewarded_at = ? WHERE id = ?`
+          )
+          .bind(nowIso, pendingRef.id)
+      );
+    }
+    stmts.push(
+      db
+        .prepare(
+          'UPDATE tenants SET referral_bonus_months = referral_bonus_months + 1 WHERE id = ?'
+        )
+        .bind(tenant.referredByTenantId),
+      db
+        .prepare(
+          'UPDATE tenants SET referral_bonus_months = referral_bonus_months + 1 WHERE id = ?'
+        )
+        .bind(tenantId)
+    );
+    rewardGranted = true;
+  }
+
+  await db.batch(stmts);
+  const updatedTenant = await getTenantById(db, tenantId);
+  return { tenant: updatedTenant, rewardGranted };
+}
+
+export async function createSupportTicket(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    tenantName: string;
+    senderName: string;
+    senderEmail: string;
+    subject: string;
+    message: string;
+  }
+): Promise<SupportTicket> {
+  await ensureDbReady(db);
+  const ticket: SupportTicket = {
+    id: `sup_${crypto.randomUUID().slice(0, 8)}`,
+    tenantId: input.tenantId,
+    tenantName: input.tenantName,
+    senderName: input.senderName,
+    senderEmail: input.senderEmail,
+    subject: input.subject.trim() || 'Consulta de soporte TuKiosco',
+    message: input.message.trim(),
+    createdAt: new Date().toISOString(),
+  };
+
+  await db
+    .prepare(
+      `INSERT INTO support_tickets (
+        id, tenant_id, tenant_name, sender_name, sender_email, subject, message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      ticket.id,
+      ticket.tenantId,
+      ticket.tenantName,
+      ticket.senderName,
+      ticket.senderEmail,
+      ticket.subject,
+      ticket.message,
+      ticket.createdAt
+    )
+    .run();
+
+  return ticket;
+}
+
+export async function updateTenantSubscription(
+  db: D1Database,
+  tenantId: string,
+  status: SubscriptionStatus
+): Promise<StoredTenant | null> {
+  const existing = await getTenantById(db, tenantId);
+  if (!existing) return null;
+
+  const pausedAt = status === 'paused' ? new Date().toISOString() : null;
+  await db
+    .prepare(
+      'UPDATE tenants SET subscription_status = ?, paused_at = ? WHERE id = ?'
+    )
+    .bind(status, pausedAt, tenantId)
+    .run();
+
+  return (await getTenantById(db, tenantId)) || null;
+}
+
+export async function getFullTenantExportData(
+  db: D1Database,
+  tenantId: string
+): Promise<{
+  tenant: StoredTenant | undefined;
+  sales: SaleItem[];
+  profiles: TenantProfile[];
+  exportedAt: string;
+}> {
+  const [tenant, sales, profiles] = await Promise.all([
+    getTenantById(db, tenantId),
+    listSalesForTenant(db, tenantId),
+    getProfilesForTenant(db, tenantId),
+  ]);
+  return {
+    tenant,
+    sales,
+    profiles,
+    exportedAt: new Date().toISOString(),
+  };
+}
+
+export async function getKioscoVoiceConfig(
+  db: D1Database,
+  tenantId: string
+): Promise<KioscoVoiceConfig> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT config_json FROM tenant_voice_configs WHERE tenant_id = ?')
+    .bind(tenantId)
+    .first<{ config_json: string }>();
+  if (!row) {
+    return {
+      ...DEFAULT_KIOSCO_VOICE_CONFIG,
+      envaseRatios: { ...DEFAULT_KIOSCO_VOICE_CONFIG.envaseRatios },
+      glossary: DEFAULT_KIOSCO_VOICE_CONFIG.glossary.map((g) => ({ ...g })),
+    };
+  }
+  try {
+    const existing = JSON.parse(row.config_json) as Partial<KioscoVoiceConfig>;
+    return {
+      ...DEFAULT_KIOSCO_VOICE_CONFIG,
+      ...existing,
+      envaseRatios: {
+        ...DEFAULT_KIOSCO_VOICE_CONFIG.envaseRatios,
+        ...(existing.envaseRatios || {}),
+      },
+      glossary: Array.isArray(existing.glossary)
+        ? existing.glossary
+        : [...DEFAULT_KIOSCO_VOICE_CONFIG.glossary],
+    };
+  } catch {
+    return {
+      ...DEFAULT_KIOSCO_VOICE_CONFIG,
+      envaseRatios: { ...DEFAULT_KIOSCO_VOICE_CONFIG.envaseRatios },
+      glossary: DEFAULT_KIOSCO_VOICE_CONFIG.glossary.map((g) => ({ ...g })),
+    };
+  }
+}
+
+export async function updateKioscoVoiceConfig(
+  db: D1Database,
+  tenantId: string,
+  patch: Partial<KioscoVoiceConfig>
+): Promise<KioscoVoiceConfig> {
+  const curr = await getKioscoVoiceConfig(db, tenantId);
+  const next: KioscoVoiceConfig = {
+    ...curr,
+    ...(patch.currency === 'ARS' || patch.currency === 'USD' || patch.currency === 'UYU'
+      ? { currency: patch.currency }
+      : {}),
+    ...(typeof patch.audioRetentionDays === 'number' && patch.audioRetentionDays >= 1
+      ? { audioRetentionDays: Math.min(365, Math.round(patch.audioRetentionDays)) }
+      : {}),
+    ...(typeof patch.dailyBudgetUsd === 'number' && patch.dailyBudgetUsd > 0
+      ? { dailyBudgetUsd: Math.round(patch.dailyBudgetUsd * 100) / 100 }
+      : {}),
+    ...(typeof patch.monthlyBudgetUsd === 'number' && patch.monthlyBudgetUsd > 0
+      ? { monthlyBudgetUsd: Math.round(patch.monthlyBudgetUsd * 100) / 100 }
+      : {}),
+    envaseRatios: patch.envaseRatios
+      ? {
+          ...curr.envaseRatios,
+          ...patch.envaseRatios,
+        }
+      : curr.envaseRatios,
+    glossary: Array.isArray(patch.glossary)
+      ? patch.glossary
+          .filter((g) => g.heard?.trim() && g.normalized?.trim())
+          .map((g) => ({
+            id: g.id || `gl_${crypto.randomUUID().slice(0, 6)}`,
+            heard: g.heard.trim(),
+            normalized: g.normalized.trim(),
+          }))
+      : curr.glossary,
+  };
+
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO tenant_voice_configs (tenant_id, config_json, updated_at) VALUES (?, ?, ?)`
+    )
+    .bind(tenantId, JSON.stringify(next), new Date().toISOString())
+    .run();
+
+  return next;
+}
+
+function summarizeVoiceUsage(stored?: Partial<VoiceUsageSummary>): VoiceUsageSummary {
+  const now = new Date();
+  const startTodayMs = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime();
+  const startMonthMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
+  const logs = (stored?.recentLogs || []).slice(0, 60);
+  let todayAudioSeconds = 0;
+  let estimatedCostTodayUsd = 0;
+  let estimatedCostMonthUsd = 0;
+
+  for (const log of logs) {
+    const ts = Date.parse(log.createdAt);
+    if (ts >= startMonthMs) {
+      estimatedCostMonthUsd += log.estimatedCostUsd;
+    }
+    if (ts >= startTodayMs) {
+      todayAudioSeconds += log.audioSeconds;
+      estimatedCostTodayUsd += log.estimatedCostUsd;
+    }
+  }
+
+  return {
+    totalOps: stored?.totalOps || 0,
+    correctedOps: stored?.correctedOps || 0,
+    totalAudioSeconds: stored?.totalAudioSeconds || 0,
+    todayAudioSeconds: Math.round(todayAudioSeconds * 10) / 10,
+    estimatedCostMonthUsd: Math.round(estimatedCostMonthUsd * 10000) / 10000,
+    estimatedCostTodayUsd: Math.round(estimatedCostTodayUsd * 10000) / 10000,
+    rateLimitRemainingRequests: stored?.rateLimitRemainingRequests ?? null,
+    rateLimitRemainingAudioSec: stored?.rateLimitRemainingAudioSec ?? null,
+    rateLimitResetAt: stored?.rateLimitResetAt ?? null,
+    recentLogs: logs.slice(0, 15),
+  };
+}
+
+async function readRawVoiceUsage(
+  db: D1Database,
+  tenantId: string
+): Promise<VoiceUsageSummary> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT usage_json FROM tenant_voice_usages WHERE tenant_id = ?')
+    .bind(tenantId)
+    .first<{ usage_json: string }>();
+  if (!row) {
+    return {
+      totalOps: 0,
+      correctedOps: 0,
+      totalAudioSeconds: 0,
+      todayAudioSeconds: 0,
+      estimatedCostMonthUsd: 0,
+      estimatedCostTodayUsd: 0,
+      recentLogs: [],
+    };
+  }
+  try {
+    return JSON.parse(row.usage_json) as VoiceUsageSummary;
+  } catch {
+    return {
+      totalOps: 0,
+      correctedOps: 0,
+      totalAudioSeconds: 0,
+      todayAudioSeconds: 0,
+      estimatedCostMonthUsd: 0,
+      estimatedCostTodayUsd: 0,
+      recentLogs: [],
+    };
+  }
+}
+
+export async function getVoiceUsageSummary(
+  db: D1Database,
+  tenantId: string
+): Promise<VoiceUsageSummary> {
+  const raw = await readRawVoiceUsage(db, tenantId);
+  return summarizeVoiceUsage(raw);
+}
+
+export async function recordVoiceTelemetry(
+  db: D1Database,
+  tenantId: string,
+  entry: {
+    model: string;
+    audioSeconds: number;
+    latencyMs: number;
+    estimatedCostUsd: number;
+    correctedByUser?: boolean;
+    rawTranscript?: string;
+    rateLimitRemainingRequests?: number | null;
+    rateLimitRemainingAudioSec?: number | null;
+    rateLimitResetAt?: string | null;
+    opConfirmed?: boolean;
+  }
+): Promise<VoiceUsageSummary> {
+  const prev = await readRawVoiceUsage(db, tenantId);
+
+  const nextLogs =
+    entry.rawTranscript !== undefined
+      ? [
+          {
+            id: `v_${crypto.randomUUID().slice(0, 8)}`,
+            model: entry.model,
+            audioSeconds: Math.round(entry.audioSeconds * 10) / 10,
+            latencyMs: Math.round(entry.latencyMs),
+            estimatedCostUsd: Math.round(entry.estimatedCostUsd * 100000) / 100000,
+            correctedByUser: Boolean(entry.correctedByUser),
+            rawTranscript: entry.rawTranscript,
+            createdAt: new Date().toISOString(),
+          },
+          ...(prev.recentLogs || []),
+        ].slice(0, 100)
+      : prev.recentLogs || [];
+
+  const nextRaw: VoiceUsageSummary = {
+    ...prev,
+    totalOps: prev.totalOps + (entry.opConfirmed ? 1 : 0),
+    correctedOps: prev.correctedOps + (entry.correctedByUser ? 1 : 0),
+    totalAudioSeconds: Math.round((prev.totalAudioSeconds + entry.audioSeconds) * 10) / 10,
+    ...(entry.rateLimitRemainingRequests !== undefined
+      ? { rateLimitRemainingRequests: entry.rateLimitRemainingRequests }
+      : {}),
+    ...(entry.rateLimitRemainingAudioSec !== undefined
+      ? { rateLimitRemainingAudioSec: entry.rateLimitRemainingAudioSec }
+      : {}),
+    ...(entry.rateLimitResetAt !== undefined
+      ? { rateLimitResetAt: entry.rateLimitResetAt }
+      : {}),
+    recentLogs: nextLogs,
+  };
+
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO tenant_voice_usages (tenant_id, usage_json, updated_at) VALUES (?, ?, ?)`
+    )
+    .bind(tenantId, JSON.stringify(nextRaw), new Date().toISOString())
+    .run();
+
+  return summarizeVoiceUsage(nextRaw);
+}
+
+export async function getTopProductNamesForTenant(
+  db: D1Database,
+  tenantId: string,
+  limit: number = 40
+): Promise<string[]> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare(
+      `SELECT product_name, SUM(quantity) as total_qty
+       FROM sales_items
+       WHERE tenant_id = ?
+         AND entry_type NOT IN ('expense', 'envase_cliente', 'cobro_fiado')
+         AND trim(product_name) != ''
+       GROUP BY lower(trim(product_name))
+       ORDER BY total_qty DESC
+       LIMIT ?`
+    )
+    .bind(tenantId, limit)
+    .all<{ product_name: string }>();
+
+  return (res.results || []).map((r) => String(r.product_name).trim()).filter(Boolean);
+}
+
+export async function getSyncSnapshot(
+  db: D1Database,
+  tenantId: string
+): Promise<{
+  tenant: StoredTenant | undefined;
+  sales: SaleItem[];
+  notifications: AppNotification[];
+}> {
+  const [tenant, sales, notifications] = await Promise.all([
+    getTenantById(db, tenantId),
+    listSalesForTenant(db, tenantId),
+    listNotificationsForTenant(db, tenantId),
+  ]);
+  return { tenant, sales, notifications };
+}

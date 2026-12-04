@@ -1,0 +1,260 @@
+export type UserRole = 'owner' | 'operador';
+
+export type SaleSource =
+  | 'whatsapp_audio'
+  | 'whatsapp_texto'
+  | 'web_audio'
+  | 'web_texto'
+  | 'manual';
+
+export type PaymentMethod =
+  | 'Efectivo'
+  | 'Mercado Pago'
+  | 'Transferencia'
+  | 'Tarjeta'
+  | 'Fiado';
+
+export type ProductCategory =
+  | 'Bebidas'
+  | 'Golosinas'
+  | 'Cigarrillos'
+  | 'Snacks'
+  | 'Almacén'
+  | 'Varios';
+
+export type SaleEntryType =
+  | 'sale'
+  | 'expense'
+  | 'envase_cliente'
+  | 'cobro_fiado'
+  | 'devolucion_envases'
+  | 'compra';
+
+export type VoiceOperationType =
+  | 'venta'
+  | 'fiado'
+  | 'cobro_fiado'
+  | 'prestamo_envases'
+  | 'devolucion_envases'
+  | 'pago_proveedor'
+  | 'compra'
+  | 'gasto';
+
+export type CurrencyCode = 'ARS' | 'USD' | 'UYU';
+
+export type EnvaseUnitAlias =
+  | 'cajon'
+  | 'pack'
+  | 'docena'
+  | 'botellon'
+  | 'canasta'
+  | 'sifon';
+
+export type EnvaseRatiosConfig = Record<EnvaseUnitAlias, number>;
+
+export interface VoiceGlossaryEntry {
+  id: string;
+  heard: string;
+  normalized: string;
+}
+
+export interface KioscoVoiceConfig {
+  currency: CurrencyCode;
+  envaseRatios: EnvaseRatiosConfig;
+  glossary: VoiceGlossaryEntry[];
+  audioRetentionDays: number;
+  dailyBudgetUsd: number;
+  monthlyBudgetUsd: number;
+}
+
+export interface VoiceUsageSummary {
+  totalOps: number;
+  correctedOps: number;
+  totalAudioSeconds: number;
+  todayAudioSeconds: number;
+  estimatedCostMonthUsd: number;
+  estimatedCostTodayUsd: number;
+  rateLimitRemainingRequests?: number | null;
+  rateLimitRemainingAudioSec?: number | null;
+  rateLimitResetAt?: string | null;
+  recentLogs: Array<{
+    id: string;
+    model: string;
+    audioSeconds: number;
+    latencyMs: number;
+    estimatedCostUsd: number;
+    correctedByUser: boolean;
+    rawTranscript: string;
+    createdAt: string;
+  }>;
+}
+
+export interface StructuredVoiceOperation {
+  tempId: string;
+  tipo: VoiceOperationType;
+  textoCrudo: string;
+  productName: string;
+  category: ProductCategory;
+  quantity: number;
+  unitPrice: number;
+  totalAmount: number;
+  paymentMethod: PaymentMethod;
+  clienteDictado?: string;
+  clienteClave?: string;
+  proveedor?: string;
+  comprobante?: string;
+  envaseTipo?: string;
+  confianza: number;
+  faltantes: string[];
+}
+
+export type ShiftKey = 'manana' | 'tarde' | 'noche';
+
+export interface SaleItem {
+  id: string;
+  tenantId: string;
+  createdByProfileId: string;
+  createdByName: string;
+  productName: string;
+  category: ProductCategory;
+  quantity: number;
+  unitPrice: number;
+  totalPrice: number;
+  paymentMethod: PaymentMethod;
+  source: SaleSource;
+  entryType?: SaleEntryType;
+  operationType?: VoiceOperationType;
+  customerName?: string;
+  customerKey?: string;
+  supplierName?: string;
+  comprobante?: string;
+  envaseTipo?: string;
+  fiadoPaid?: boolean;
+  fiadoPaidMethod?: Exclude<PaymentMethod, 'Fiado'>;
+  fiadoSettledAt?: string;
+  envaseReturned?: boolean;
+  envaseReturnedAt?: string;
+  editCount?: number;
+  previousTotalPrice?: number;
+  lastEditedByName?: string;
+  lastEditedByRole?: UserRole;
+  rawTranscript?: string;
+  voiceModel?: string;
+  voiceAudioSeconds?: number;
+  voiceLatencyMs?: number;
+  voiceEstimatedCostUsd?: number;
+  idempotencyKey?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TenantProfile {
+  id: string;
+  tenantId: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  active: boolean;
+  whatsappPhone?: string;
+  shiftStart?: string;
+  shiftEnd?: string;
+  createdAt: string;
+}
+
+export type SubscriptionStatus = 'active' | 'paused';
+
+export interface TenantInfo {
+  id: string;
+  name: string;
+  whatsappPhone: string;
+  webhookToken: string;
+  isDemo: boolean;
+  subscriptionStatus?: SubscriptionStatus;
+  pausedAt?: string;
+  referralCode?: string;
+  referredByTenantId?: string;
+  referralBonusMonths?: number;
+  whatsappActivated?: boolean;
+  createdAt: string;
+}
+
+export interface ReferralRecord {
+  id: string;
+  referrerTenantId: string;
+  referredTenantId: string;
+  referredKioscoName: string;
+  referredWhatsappPhone: string;
+  status: 'pending_whatsapp' | 'rewarded';
+  createdAt: string;
+  rewardedAt?: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  tenantId: string;
+  tenantName: string;
+  senderName: string;
+  senderEmail: string;
+  subject: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface AuthSession {
+  token: string;
+  profile: TenantProfile;
+  tenant: TenantInfo;
+}
+
+export interface ParsedSaleDraft {
+  productName: string;
+  category: ProductCategory;
+  quantity: number;
+  unitPrice: number;
+  paymentMethod: PaymentMethod;
+  entryType?: SaleEntryType;
+  operationType?: VoiceOperationType;
+  customerName?: string;
+  customerKey?: string;
+  supplierName?: string;
+  comprobante?: string;
+  envaseTipo?: string;
+  rawTranscript?: string;
+  correctedByUser?: boolean;
+  confianza?: number;
+}
+
+export interface ArcaWaitlistEntry {
+  cuit: string;
+  condicionIva: string;
+  puntoVenta: number;
+  contactEmail: string;
+  submittedAt: string;
+}
+
+export type NotificationCategory =
+  | 'sale'
+  | 'supplier'
+  | 'fiado'
+  | 'team'
+  | 'alert';
+
+export type NotificationTargetTab =
+  | 'overview'
+  | 'sales'
+  | 'whatsapp'
+  | 'notifications'
+  | 'users';
+
+export interface AppNotification {
+  id: string;
+  tenantId: string;
+  title: string;
+  body: string;
+  category: NotificationCategory;
+  read: boolean;
+  targetTab: NotificationTargetTab;
+  amountLabel?: string;
+  createdAt: string;
+}
+

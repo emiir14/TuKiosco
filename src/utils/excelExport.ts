@@ -1,0 +1,246 @@
+import * as XLSX from 'xlsx';
+import type { SaleItem, TenantInfo, TenantProfile } from '../types';
+import {
+  computeFiadoAccounts,
+  computeSalesLedgerPartitions,
+  computeTopProducts,
+  SALE_SOURCE_LABELS,
+} from '../lib/analytics';
+
+function buildSalesOnlyWorksheet(items: SaleItem[]): XLSX.WorkSheet {
+  const rows = items.map((item) => {
+    const dt = new Date(item.createdAt);
+    return {
+      Fecha: dt.toLocaleDateString('es-AR'),
+      Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
+      Producto: item.productName,
+      Categoría: item.category,
+      Cantidad: item.quantity,
+      'Precio Unitario ($)': item.unitPrice,
+      'Total ($)': item.totalPrice,
+      'Medio de Pago': item.paymentMethod,
+      Origen: item.fiadoPaid
+        ? `Cobro fiado (${item.customerName || 'Cliente'})`
+        : SALE_SOURCE_LABELS[item.source] || item.source,
+      'Cajero / Registró': item.createdByName,
+    };
+  });
+
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ Fecha: '', Hora: '', Producto: 'Sin ventas en el filtro', Categoría: '', Cantidad: 0, 'Precio Unitario ($)': 0, 'Total ($)': 0, 'Medio de Pago': '', Origen: '', 'Cajero / Registró': '' }]
+  );
+  ws['!cols'] = [
+    { wch: 12 },
+    { wch: 8 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 10 },
+    { wch: 18 },
+    { wch: 15 },
+    { wch: 16 },
+    { wch: 24 },
+    { wch: 20 },
+  ];
+  return ws;
+}
+
+function buildFiadosWorksheet(items: SaleItem[]): XLSX.WorkSheet {
+  const rows = items.map((item) => {
+    const dt = new Date(item.createdAt);
+    return {
+      Fecha: dt.toLocaleDateString('es-AR'),
+      Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
+      'Cliente (Quién debe)': item.customerName || 'Cliente sin nombre',
+      'Qué llevó': `${item.quantity}x ${item.productName}`,
+      'Monto ($)': item.totalPrice,
+      Estado: item.fiadoPaid
+        ? `Cobrado (${item.fiadoPaidMethod || item.paymentMethod})`
+        : 'Pendiente de cobro',
+      'Anotado por': item.createdByName,
+    };
+  });
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ Fecha: '', Hora: '', 'Cliente (Quién debe)': 'Sin fiados en el filtro', 'Qué llevó': '', 'Monto ($)': 0, Estado: '', 'Anotado por': '' }]
+  );
+  ws['!cols'] = [
+    { wch: 12 },
+    { wch: 8 },
+    { wch: 24 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 22 },
+    { wch: 20 },
+  ];
+  return ws;
+}
+
+function buildSuppliersWorksheet(items: SaleItem[]): XLSX.WorkSheet {
+  const rows = items.map((item) => {
+    const dt = new Date(item.createdAt);
+    return {
+      Fecha: dt.toLocaleDateString('es-AR'),
+      Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
+      'Proveedor / Concepto': item.productName,
+      'Factura / Remito': item.comprobante || '',
+      'Medio de Pago': item.paymentMethod,
+      'Monto Pagado ($)': item.totalPrice,
+      'Registrado por': item.createdByName,
+      Detalle: item.rawTranscript || '',
+    };
+  });
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ Fecha: '', Hora: '', 'Proveedor / Concepto': 'Sin pagos a proveedores en el filtro', 'Factura / Remito': '', 'Medio de Pago': '', 'Monto Pagado ($)': 0, 'Registrado por': '', Detalle: '' }]
+  );
+  ws['!cols'] = [
+    { wch: 12 },
+    { wch: 8 },
+    { wch: 28 },
+    { wch: 18 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 20 },
+    { wch: 36 },
+  ];
+  return ws;
+}
+
+function buildEnvasesWorksheet(clientItems: SaleItem[]): XLSX.WorkSheet {
+  const rows = clientItems.map((item) => ({
+    Movimiento:
+      item.entryType === 'devolucion_envases'
+        ? 'Devolución de cliente'
+        : 'Me deben envase (Cliente)',
+    Cliente: item.customerName || 'Cliente',
+    Envase: item.productName,
+    Cantidad: item.quantity,
+    Estado:
+      item.entryType === 'devolucion_envases' || item.envaseReturned
+        ? 'Devuelto'
+        : 'Pendiente',
+    Fecha: new Date(item.createdAt).toLocaleDateString('es-AR'),
+    'Registrado por': item.createdByName,
+  }));
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ Movimiento: 'Sin envases registrados', Cliente: '', Envase: '', Cantidad: 0, Estado: '', Fecha: '', 'Registrado por': '' }]
+  );
+  ws['!cols'] = [
+    { wch: 26 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 10 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 20 },
+  ];
+  return ws;
+}
+
+function buildTopProductsWorksheet(items: SaleItem[]): XLSX.WorkSheet {
+  const topProducts = computeTopProducts(items, 50, 'revenue').map((p, idx) => ({
+    Ranking: idx + 1,
+    Producto: p.productName,
+    Categoría: p.category,
+    'Unidades Vendidas': p.unitsSold,
+    'Total Recaudado ($)': p.revenue,
+  }));
+
+  const wsTop = XLSX.utils.json_to_sheet(topProducts);
+  wsTop['!cols'] = [
+    { wch: 9 },
+    { wch: 28 },
+    { wch: 14 },
+    { wch: 18 },
+    { wch: 20 },
+  ];
+  return wsTop;
+}
+
+function safeFileSlug(tenantName: string): string {
+  return tenantName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+}
+
+function buildCoreSalesWorkbook(items: SaleItem[]): XLSX.WorkBook {
+  const partitions = computeSalesLedgerPartitions(items);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, buildSalesOnlyWorksheet(partitions.ventas), 'Ventas');
+  XLSX.utils.book_append_sheet(wb, buildFiadosWorksheet(partitions.fiados), 'Fiados');
+  XLSX.utils.book_append_sheet(
+    wb,
+    buildSuppliersWorksheet(partitions.proveedoresYGastos),
+    'Proveedores y Gastos'
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    buildEnvasesWorksheet(partitions.envasesMeDeben),
+    'Envases'
+  );
+  XLSX.utils.book_append_sheet(wb, buildTopProductsWorksheet(items), 'Lo más vendido');
+  return wb;
+}
+
+export function exportSalesToExcel(items: SaleItem[], tenantName: string): void {
+  const wb = buildCoreSalesWorkbook(items);
+  const safeSlug = safeFileSlug(tenantName);
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(wb, `tukiosco-${safeSlug || 'ventas'}-${dateStamp}.xlsx`);
+}
+
+export function exportFullBackupToExcel(input: {
+  tenant: TenantInfo;
+  sales: SaleItem[];
+  profiles: TenantProfile[];
+}): void {
+  const { tenant, sales, profiles } = input;
+  const wb = buildCoreSalesWorkbook(sales);
+
+  const fiadoAccounts = computeFiadoAccounts(sales);
+  const fiadoRows = fiadoAccounts.pending.map((cust) => ({
+    Cliente: cust.customerName,
+    'Saldo Pendiente ($)': cust.pendingTotal,
+    'Cantidad de Ítems': cust.items.length,
+    Detalle: cust.items.map((i) => `${i.quantity}x ${i.productName}`).join(' · '),
+  }));
+  const wsFiado = XLSX.utils.json_to_sheet(
+    fiadoRows.length > 0
+      ? fiadoRows
+      : [{ Cliente: 'Sin fiados pendientes', 'Saldo Pendiente ($)': 0, 'Cantidad de Ítems': 0, Detalle: '' }]
+  );
+  wsFiado['!cols'] = [{ wch: 24 }, { wch: 18 }, { wch: 16 }, { wch: 44 }];
+  XLSX.utils.book_append_sheet(wb, wsFiado, 'Resumen Fiados');
+
+  const teamRows = profiles.map((p) => ({
+    Nombre: p.fullName,
+    Email: p.email,
+    Rol: p.role === 'owner' ? 'Dueño' : 'Cajero',
+    Estado: p.active ? 'Activo' : 'Inactivo',
+    'WhatsApp Autorizado': p.whatsappPhone || '',
+    'Horario Entrada': p.shiftStart || '',
+    'Horario Salida': p.shiftEnd || '',
+  }));
+  const wsTeam = XLSX.utils.json_to_sheet(teamRows);
+  wsTeam['!cols'] = [
+    { wch: 26 },
+    { wch: 24 },
+    { wch: 10 },
+    { wch: 10 },
+    { wch: 20 },
+    { wch: 14 },
+    { wch: 14 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsTeam, 'Equipo y Turnos');
+
+  const safeSlug = safeFileSlug(tenant.name);
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(wb, `respaldo-completo-${safeSlug || 'comercio'}-${dateStamp}.xlsx`);
+}
