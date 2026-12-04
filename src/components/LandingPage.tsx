@@ -118,7 +118,7 @@ const COUNTER_LEDGER_GROUPS: CounterLedgerPreviewGroup[] = [
   {
     key: 'fiados',
     tabLabel: 'Fiados',
-    title: 'Cuánto me fía / debe tal persona',
+    title: 'Cuánto fie / me debe tal persona',
     subtitle: 'Cuentas corrientes de vecinos listas para marcar cobradas',
     voiceExample: '“Anotá 2 Coca 500ml fiado a Juan a 1800”',
     totalLabel: 'Por cobrar',
@@ -379,7 +379,7 @@ export function LandingPage({
               {/* Left Side: Heading + Selector Tabs + CTA (compact, no wasted vertical space) */}
               <div className="min-w-0 lg:col-span-5">
                 <h2 className="text-balance text-xl leading-snug font-bold tracking-tight text-foreground sm:text-3xl">
-                  Sabes cuánto le debes a cada proveedor, qué pagaste, quién te fía y quién te debe un envase?
+                  ¿Sabés cuánto le debés a cada proveedor, qué pagaste, a quién le fiaste y quién te debe un envase?
                 </h2>
                 <p className="mt-2.5 text-sm leading-relaxed text-muted-foreground sm:mt-3 sm:text-base">
                   Dejá atrás los papelitos pegados en la caja. Elegí qué querés revisar del
