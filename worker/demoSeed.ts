@@ -8,12 +8,20 @@ import type {
   TenantInfo,
   TenantProfile,
 } from '../src/types';
-import { hashPassword } from './crypto';
-
 export const DEMO_TENANT_ID = 'demo-kiosco-palermo';
 export const DEMO_OWNER_ID = 'demo-owner-carlos';
 export const DEMO_OPERATOR_ID = 'demo-operador-lucia';
 export const TEST_USER_ID = 'demo-user-test';
+
+// Precomputed PBKDF2-SHA256 hashes for the demo accounts.
+// Generating these at request time costs ~200 ms of CPU and exceeds the
+// Workers Free 10 ms budget, so they are stored as constants instead.
+const DEMO_OWNER_PASSWORD_HASH =
+  'pbkdf2_sha256$100000$f2679f7791d45cacb37ff4218904593e$91fea6b84dbe7aea14f7815f5740854a815b3fa3839f5982355accf405e03fc8';
+const DEMO_TEST_PASSWORD_HASH =
+  'pbkdf2_sha256$100000$c2a189562be940bf020a189292008d2f$062be440ad4a9cdbbbdde488b0ea26a89684c4ccb7680cdce1db3ca0949524fa';
+const DEMO_OPERATOR_PASSWORD_HASH =
+  'pbkdf2_sha256$100000$79950aae2e06095b4b81b1c5c2141e73$93586e01c2c08221e499d47d76bca35d98edf7567e7d102adb1eca905b3d0543';
 
 export interface StoredProfile extends TenantProfile {
   passwordHash: string;
@@ -47,11 +55,9 @@ export async function buildDemoSeedData(): Promise<{
     createdAt: minsAgo(60 * 24 * 14),
   };
 
-  const [ownerHash, testHash, operatorHash] = await Promise.all([
-    hashPassword('DemoKiosco2026!'),
-    hashPassword('admin'),
-    hashPassword('CajaTurno2026!'),
-  ]);
+  const ownerHash = DEMO_OWNER_PASSWORD_HASH;
+  const testHash = DEMO_TEST_PASSWORD_HASH;
+  const operatorHash = DEMO_OPERATOR_PASSWORD_HASH;
 
   const demoOwner: StoredProfile = {
     id: DEMO_OWNER_ID,

@@ -3,6 +3,7 @@
 import type {
   AppNotification,
   ArcaWaitlistEntry,
+  AssumablePaymentMethod,
   KioscoVoiceConfig,
   NotificationCategory,
   NotificationTargetTab,
@@ -47,6 +48,8 @@ import {
 
 export { DEMO_OPERATOR_ID, DEMO_OWNER_ID, DEMO_TENANT_ID, TEST_USER_ID, type StoredProfile, type StoredTenant } from './demoSeed';
 
+export type PasswordHashFn = (password: string) => Promise<string>;
+
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
@@ -61,6 +64,7 @@ const SCHEMA_STATEMENTS = [
     referred_by_tenant_id TEXT,
     referral_bonus_months INTEGER NOT NULL DEFAULT 0,
     whatsapp_activated INTEGER NOT NULL DEFAULT 0,
+    data_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS profiles (
@@ -86,10 +90,11 @@ const SCHEMA_STATEMENTS = [
     created_by_name TEXT NOT NULL,
     product_name TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'Varios',
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    quantity REAL NOT NULL CHECK (quantity > 0),
     unit_price REAL NOT NULL CHECK (unit_price >= 0),
     total_price REAL NOT NULL CHECK (total_price >= 0),
     payment_method TEXT NOT NULL DEFAULT 'Efectivo',
+    payment_method_inferred INTEGER NOT NULL DEFAULT 0,
     source TEXT NOT NULL CHECK (source IN ('whatsapp_audio', 'whatsapp_texto', 'web_audio', 'web_texto', 'manual')),
     entry_type TEXT NOT NULL DEFAULT 'sale' CHECK (entry_type IN ('sale', 'expense', 'envase_cliente', 'cobro_fiado', 'devolucion_envases', 'compra')),
     operation_type TEXT,
@@ -177,6 +182,48 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL,
     PRIMARY KEY (tenant_id, idempotency_key)
   )`,
+  `CREATE TABLE IF NOT EXISTS usage_daily (
+    day TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (day, provider, metric)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_daily_provider_day ON usage_daily (provider, day)`,
+  `CREATE TABLE IF NOT EXISTS whatsapp_senders (
+    month TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (month, sender_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS usage_state (
+    provider TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, metric)
+  )`,
+  `CREATE TABLE IF NOT EXISTS provider_credentials (
+    provider TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+];
+
+// Bump tenants.data_version on every dashboard-visible mutation so the
+// foreground sync can cheaply detect changes without scanning whole tables.
+// Single-line bodies: D1's remote SQL parser is sensitive to newlines inside
+// trigger definitions.
+const SYNC_TRIGGER_STATEMENTS = [
+  `CREATE TRIGGER IF NOT EXISTS trg_sales_items_ai AFTER INSERT ON sales_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_sales_items_au AFTER UPDATE ON sales_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_sales_items_ad AFTER DELETE ON sales_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_notifications_ai AFTER INSERT ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_notifications_au AFTER UPDATE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_notifications_ad AFTER DELETE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END`,
 ];
 
 const bootstrappedDbs = new WeakSet<object>();
@@ -191,7 +238,10 @@ async function ensureDbReady(db: D1Database): Promise<void> {
       .bind(DEMO_TENANT_ID)
       .first<{ id: string }>();
   } catch {
-    await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+    await db.batch([
+      ...SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)),
+      ...SYNC_TRIGGER_STATEMENTS.map((sql) => db.prepare(sql)),
+    ]);
     existingDemo = await db
       .prepare('SELECT id FROM tenants WHERE id = ?')
       .bind(DEMO_TENANT_ID)
@@ -200,6 +250,39 @@ async function ensureDbReady(db: D1Database): Promise<void> {
 
   if (!existingDemo) {
     await seedDemoIntoDb(db);
+  }
+
+  // Existing databases created before data_version existed need a one-time
+  // migration; fresh databases already include the column and triggers.
+  const tenantColumns = await db
+    .prepare('PRAGMA table_info(tenants)')
+    .all<{ name?: string }>();
+  const hasDataVersion = (tenantColumns.results || []).some(
+    (column) => column.name === 'data_version'
+  );
+  if (!hasDataVersion) {
+    await db.batch([
+      db.prepare(
+        'ALTER TABLE tenants ADD COLUMN data_version INTEGER NOT NULL DEFAULT 0'
+      ),
+      ...SYNC_TRIGGER_STATEMENTS.map((sql) => db.prepare(sql)),
+    ]);
+  }
+
+  // Existing databases created before payment_method_inferred existed need a
+  // one-time migration; fresh databases already include the column.
+  const saleColumns = await db
+    .prepare('PRAGMA table_info(sales_items)')
+    .all<{ name?: string }>();
+  const hasPaymentMethodInferred = (saleColumns.results || []).some(
+    (column) => column.name === 'payment_method_inferred'
+  );
+  if (!hasPaymentMethodInferred) {
+    await db
+      .prepare(
+        'ALTER TABLE sales_items ADD COLUMN payment_method_inferred INTEGER NOT NULL DEFAULT 0'
+      )
+      .run();
   }
 
   bootstrappedDbs.add(db);
@@ -415,6 +498,7 @@ function mapSaleRow(row: Record<string, unknown>): SaleItem {
     unitPrice: Number(row.unit_price),
     totalPrice: Number(row.total_price),
     paymentMethod: (row.payment_method as PaymentMethod) || 'Efectivo',
+    ...(row.payment_method_inferred ? { paymentMethodInferred: true } : {}),
     source: row.source as SaleSource,
     entryType: (row.entry_type as SaleEntryType) || 'sale',
     ...(row.operation_type
@@ -483,14 +567,15 @@ function buildInsertSaleStatement(db: D1Database, item: SaleItem): D1PreparedSta
     .prepare(
       `INSERT INTO sales_items (
         id, tenant_id, created_by_profile_id, created_by_name, product_name, category,
-        quantity, unit_price, total_price, payment_method, source, entry_type,
+        quantity, unit_price, total_price, payment_method, payment_method_inferred,
+        source, entry_type,
         operation_type, customer_name, customer_key, supplier_name, comprobante,
         envase_tipo, fiado_paid, fiado_paid_method, fiado_settled_at,
         envase_returned, envase_returned_at, edit_count, previous_total_price,
         last_edited_by_name, last_edited_by_role, raw_transcript, voice_model,
         voice_audio_seconds, voice_latency_ms, voice_estimated_cost_usd,
         idempotency_key, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       item.id,
@@ -503,6 +588,7 @@ function buildInsertSaleStatement(db: D1Database, item: SaleItem): D1PreparedSta
       item.unitPrice,
       item.totalPrice,
       item.paymentMethod,
+      item.paymentMethodInferred ? 1 : 0,
       item.source,
       item.entryType || 'sale',
       item.operationType || null,
@@ -793,7 +879,8 @@ export async function createTenantAndOwner(
     password: string;
     whatsappPhone: string;
     referralCode?: string;
-  }
+  },
+  hashPasswordFn: PasswordHashFn = hashPassword
 ): Promise<{ tenant: StoredTenant; profile: TenantProfile }> {
   await ensureDbReady(db);
   const normalizedEmail = input.email.trim().toLowerCase();
@@ -823,7 +910,7 @@ export async function createTenantAndOwner(
     createdAt: nowIso,
   };
 
-  const passwordHash = await hashPassword(input.password);
+  const passwordHash = await hashPasswordFn(input.password);
   const profile: StoredProfile = {
     id: profileId,
     tenantId,
@@ -919,7 +1006,8 @@ export async function createSubProfile(
     whatsappPhone?: string;
     shiftStart?: string;
     shiftEnd?: string;
-  }
+  },
+  hashPasswordFn: PasswordHashFn = hashPassword
 ): Promise<TenantProfile> {
   await ensureDbReady(db);
   const normalizedEmail = input.email.trim().toLowerCase();
@@ -941,7 +1029,7 @@ export async function createSubProfile(
   }
 
   const profileId = crypto.randomUUID();
-  const passwordHash = await hashPassword(input.password);
+  const passwordHash = await hashPasswordFn(input.password);
   const nowIso = new Date().toISOString();
 
   const profile: StoredProfile = {
@@ -1305,6 +1393,7 @@ export async function insertSalesItems(
       unitPrice: d.unitPrice,
       totalPrice: Math.round(d.quantity * d.unitPrice * 100) / 100,
       paymentMethod: d.paymentMethod,
+      ...(d.paymentMethodInferred ? { paymentMethodInferred: true } : {}),
       source: input.source,
       entryType: d.entryType || 'sale',
       ...(d.operationType ? { operationType: d.operationType } : {}),
@@ -1461,7 +1550,7 @@ export async function updateSaleItem(
 
   const quantity =
     typeof patch.quantity === 'number' && patch.quantity > 0
-      ? Math.round(patch.quantity)
+      ? Math.round(patch.quantity * 1000) / 1000
       : existing.quantity;
   const unitPrice =
     typeof patch.unitPrice === 'number' && patch.unitPrice >= 0
@@ -1483,6 +1572,7 @@ export async function updateSaleItem(
     unitPrice,
     totalPrice: Math.round(quantity * unitPrice * 100) / 100,
     paymentMethod: nextPayment,
+    ...(patch.paymentMethod ? { paymentMethodInferred: false } : {}),
     customerName: nextCustomerName,
     customerKey: nextCustomerName ? normalizeClientKey(nextCustomerName) : undefined,
     editCount: (existing.editCount || 0) + 1,
@@ -1495,7 +1585,8 @@ export async function updateSaleItem(
     .prepare(
       `UPDATE sales_items SET
         product_name = ?, category = ?, quantity = ?, unit_price = ?, total_price = ?,
-        payment_method = ?, customer_name = ?, customer_key = ?, edit_count = ?,
+        payment_method = ?, payment_method_inferred = ?,
+        customer_name = ?, customer_key = ?, edit_count = ?,
         previous_total_price = ?, last_edited_by_name = ?, last_edited_by_role = ?, updated_at = ?
        WHERE id = ? AND tenant_id = ?`
     )
@@ -1506,6 +1597,7 @@ export async function updateSaleItem(
       updated.unitPrice,
       updated.totalPrice,
       updated.paymentMethod,
+      updated.paymentMethodInferred ? 1 : 0,
       updated.customerName || null,
       updated.customerKey || null,
       updated.editCount || 1,
@@ -1534,6 +1626,7 @@ export async function settleFiadoItem(
   const updated: SaleItem = {
     ...existing,
     paymentMethod: paidMethod,
+    paymentMethodInferred: false,
     fiadoPaid: true,
     fiadoPaidMethod: paidMethod,
     fiadoSettledAt: nowIso,
@@ -1543,7 +1636,8 @@ export async function settleFiadoItem(
   await db
     .prepare(
       `UPDATE sales_items SET
-        payment_method = ?, fiado_paid = 1, fiado_paid_method = ?, fiado_settled_at = ?, updated_at = ?
+        payment_method = ?, payment_method_inferred = 0, fiado_paid = 1,
+        fiado_paid_method = ?, fiado_settled_at = ?, updated_at = ?
        WHERE id = ? AND tenant_id = ?`
     )
     .bind(paidMethod, paidMethod, nowIso, nowIso, saleId, tenantId)
@@ -1904,9 +1998,17 @@ export async function getKioscoVoiceConfig(
   }
   try {
     const existing = JSON.parse(row.config_json) as Partial<KioscoVoiceConfig>;
+    const rawDefault = existing.defaultPaymentMethod;
+    const defaultPaymentMethod: AssumablePaymentMethod =
+      rawDefault === 'Mercado Pago' ||
+      rawDefault === 'Transferencia' ||
+      rawDefault === 'Tarjeta'
+        ? rawDefault
+        : 'Efectivo';
     return {
       ...DEFAULT_KIOSCO_VOICE_CONFIG,
       ...existing,
+      defaultPaymentMethod,
       envaseRatios: {
         ...DEFAULT_KIOSCO_VOICE_CONFIG.envaseRatios,
         ...(existing.envaseRatios || {}),
@@ -1943,6 +2045,12 @@ export async function updateKioscoVoiceConfig(
       : {}),
     ...(typeof patch.monthlyBudgetUsd === 'number' && patch.monthlyBudgetUsd > 0
       ? { monthlyBudgetUsd: Math.round(patch.monthlyBudgetUsd * 100) / 100 }
+      : {}),
+    ...(patch.defaultPaymentMethod === 'Efectivo' ||
+    patch.defaultPaymentMethod === 'Mercado Pago' ||
+    patch.defaultPaymentMethod === 'Transferencia' ||
+    patch.defaultPaymentMethod === 'Tarjeta'
+      ? { defaultPaymentMethod: patch.defaultPaymentMethod }
       : {}),
     envaseRatios: patch.envaseRatios
       ? {
@@ -2150,38 +2258,27 @@ export async function getSyncSnapshot(
   notifications?: AppNotification[];
 }> {
   await ensureDbReady(db);
-  const [tenantRow, salesMeta, notifMeta] = await db.batch([
-    db.prepare('SELECT * FROM tenants WHERE id = ?').bind(tenantId),
-    db
-      .prepare(
-        `SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_u FROM sales_items WHERE tenant_id = ?`
-      )
-      .bind(tenantId),
-    db
-      .prepare(
-        `SELECT COUNT(*) AS cnt, COALESCE(SUM(read), 0) AS read_sum, COALESCE(MAX(created_at), '') AS max_c FROM notifications WHERE tenant_id = ?`
-      )
-      .bind(tenantId),
-  ]);
 
-  const rawTenant = (tenantRow.results || [])[0] as Record<string, unknown> | undefined;
+  // The foreground sync polls every 10 s. Reading the tenant row (1 row) is
+  // enough to detect changes because sales/notification triggers bump
+  // data_version. This avoids COUNT(*)/MAX() table scans on every poll, which
+  // would otherwise burn the D1 Free 5M rows-read/day budget.
+  const rawTenant = await db
+    .prepare('SELECT * FROM tenants WHERE id = ?')
+    .bind(tenantId)
+    .first<Record<string, unknown>>();
+
   if (!rawTenant) {
     return { unchanged: false, version: '' };
   }
   const tenant = mapTenantRow(rawTenant);
-  const sRow = ((salesMeta.results || [])[0] || {}) as Record<string, unknown>;
-  const nRow = ((notifMeta.results || [])[0] || {}) as Record<string, unknown>;
 
   const version = [
+    Number(rawTenant.data_version || 0),
     tenant.subscriptionStatus,
     tenant.whatsappActivated ? 1 : 0,
     tenant.referralBonusMonths,
     tenant.whatsappPhone,
-    Number(sRow.cnt || 0),
-    String(sRow.max_u || ''),
-    Number(nRow.cnt || 0),
-    Number(nRow.read_sum || 0),
-    String(nRow.max_c || ''),
   ].join('|');
 
   if (clientVersion && clientVersion === version) {

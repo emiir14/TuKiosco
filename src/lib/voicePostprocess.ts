@@ -7,7 +7,7 @@ import type {
   VoiceGlossaryEntry,
   VoiceOperationType,
 } from '../types';
-import { detectPaymentMethod, inferCategory } from './salesParser';
+import { detectExplicitPaymentMethod, inferCategory } from './salesParser';
 
 export const DEFAULT_ENVASE_RATIOS: EnvaseRatiosConfig = {
   cajon: 12,
@@ -31,6 +31,7 @@ export const DEFAULT_KIOSCO_VOICE_CONFIG: KioscoVoiceConfig = {
   audioRetentionDays: 30,
   dailyBudgetUsd: 1.5,
   monthlyBudgetUsd: 20,
+  defaultPaymentMethod: 'Efectivo',
 };
 
 export const FIXED_KIOSCO_WHISPER_PROMPT =
@@ -467,6 +468,95 @@ export function normalizeArgentineNumbersAndUnits(
   };
 }
 
+const MEASURE_UNIT =
+  '(?:kilos?|kilogramos?|kg|litros?|lts?|lt|mililitros?|ml|cc|gramos?|grs?|gr|docenas?|unidades?|u|botellas?|paquetes?|cajas?|cajones?|bolsas?|sobres?|latas?|frascos?|metros?|m)';
+
+function roundQuantity(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Converts spoken fractional quantities ("kilo y medio", "medio kilo",
+ * "tres cuartos de kilo", "1/2 kg", "1 kilo y cuarto") into decimal
+ * numbers so the segment splitter and the quantity extractor can handle
+ * them without breaking the phrase at the "y".
+ */
+export function normalizeFractionalQuantities(input: string): string {
+  let text = input;
+  const num = '(\\d+(?:\\.\\d+)?)';
+  const unit = MEASURE_UNIT;
+
+  // Slash fractions: 1/2, 1/4, 3/4.
+  text = text.replace(/\b(\d+)\s*\/\s*(\d+)\b/g, (match, a, b) => {
+    const denominator = Number(b);
+    if (!denominator) return match;
+    return String(roundQuantity(Number(a) / denominator));
+  });
+
+  // N unit y M cuartos -> N + M * 0.25 unit (after Spanish numbers were
+  // normalized, "tres" may already be "3").
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+(\\d+)\\s+cuartos?\\b`, 'gi'),
+    (_m, n, u, q) => `${roundQuantity(Number(n) + Number(q) * 0.25)} ${u}`
+  );
+
+  // N unit y tres cuartos -> N.75 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+tres\\s+cuartos?\\b`, 'gi'),
+    (_m, n, u) => `${roundQuantity(Number(n) + 0.75)} ${u}`
+  );
+
+  // N unit y cuarto -> N.25 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+cuartos?\\b`, 'gi'),
+    (_m, n, u) => `${roundQuantity(Number(n) + 0.25)} ${u}`
+  );
+
+  // N unit y medio/media -> N.5 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+(?:medio|media)\\b`, 'gi'),
+    (_m, n, u) => `${roundQuantity(Number(n) + 0.5)} ${u}`
+  );
+
+  // N y medio/media unit -> N.5 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+y\\s+(?:medio|media)\\s+(${unit})\\b`, 'gi'),
+    (_m, n, u) => `${roundQuantity(Number(n) + 0.5)} ${u}`
+  );
+
+  // N cuartos de unit -> N * 0.25 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+cuartos?\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
+    (_m, n, u) => `${roundQuantity(Number(n) * 0.25)} ${u}`
+  );
+
+  // tres cuartos de unit -> 0.75 unit (when the number was not normalized yet)
+  text = text.replace(
+    new RegExp(`\\btres\\s+cuartos?\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
+    (_m, u) => `0.75 ${u}`
+  );
+
+  // un/medio cuarto de unit -> 0.25 unit
+  text = text.replace(
+    new RegExp(`\\b(?:un|una|medio|media)\\s+cuarto\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
+    (_m, u) => `0.25 ${u}`
+  );
+
+  // unit y medio/media (without an explicit number) -> 1.5 unit
+  text = text.replace(
+    new RegExp(`\\b(${unit})\\s+y\\s+(?:medio|media)\\b`, 'gi'),
+    (_m, u) => `1.5 ${u}`
+  );
+
+  // medio/media unit -> 0.5 unit
+  text = text.replace(
+    new RegExp(`\\b(?:medio|media)\\s+(${unit})\\b`, 'gi'),
+    (_m, u) => `0.5 ${u}`
+  );
+
+  return text;
+}
+
 export function mergeChunkTranscripts(
   chunks: Array<{ text: string; durationSec: number }>
 ): string {
@@ -638,7 +728,8 @@ function splitMultiOperations(normalizedText: string): string[] {
 
   // If the entire phrase starts with "fiado a X ..." and has no other verb/payment trigger after commas/"y", keep "fiado a X" context cleanly
   const rawParts = prepared
-    .split(/(?:\.|;|\+|\s+y\s+|\s*,\s*)/i)
+    // Don't split decimal quantities like "1.5" or "0.75".
+    .split(/(?:\.(?!\d)|;|\+|\s+y\s+|\s*,\s*)/i)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 
@@ -658,11 +749,13 @@ export function parseVoiceTextToStructuredOperations(
   }
 
   const withGlossary = applyDomainGlossary(withoutHallucinations, config.glossary);
-  const { normalizedText, ambiguousTokens } =
+  const { normalizedText: numbersNormalized, ambiguousTokens } =
     normalizeArgentineNumbersAndUnits(withGlossary);
+  const normalizedText = normalizeFractionalQuantities(numbersNormalized);
 
   const rawSegments = splitMultiOperations(normalizedText);
-  const globalPayment = detectPaymentMethod(normalizedText);
+  const explicitGlobalPayment = detectExplicitPaymentMethod(normalizedText);
+  const defaultPaymentMethod = config.defaultPaymentMethod || 'Efectivo';
   const globalHasFiado = /\b(fiado|fiao|cuenta\s*corriente)\b/i.test(normalizedText);
   const globalCustomer = globalHasFiado
     ? extractCustomerFromPhrase(normalizedText)
@@ -677,15 +770,16 @@ export function parseVoiceTextToStructuredOperations(
     lastOpType = tipo;
 
     const { comprobante, strippedText } = extractComprobante(segment);
-    const localPayment = detectPaymentMethod(strippedText);
-    const paymentMethod: PaymentMethod =
-      tipo === 'fiado'
-        ? 'Fiado'
-        : localPayment !== 'Efectivo'
-        ? localPayment
-        : tipo === 'venta' && globalPayment !== 'Fiado'
-        ? globalPayment
-        : 'Efectivo';
+    const explicitLocalPayment = detectExplicitPaymentMethod(strippedText);
+    const inheritedGlobalPayment = tipo === 'venta' ? explicitGlobalPayment : null;
+    const explicitPayment = explicitLocalPayment ?? inheritedGlobalPayment;
+    let paymentMethod: PaymentMethod =
+      tipo === 'fiado' ? 'Fiado' : explicitPayment ?? defaultPaymentMethod;
+    let paymentMethodInferred = tipo !== 'fiado' && !explicitPayment;
+    if (tipo !== 'fiado' && paymentMethod === 'Fiado') {
+      paymentMethod = defaultPaymentMethod;
+      paymentMethodInferred = true;
+    }
 
     let extractedCustomer = extractCustomerFromPhrase(strippedText);
     if (!extractedCustomer && (tipo === 'fiado' || tipo === 'cobro_fiado' || tipo === 'prestamo_envases')) {
@@ -775,7 +869,8 @@ export function parseVoiceTextToStructuredOperations(
         quantity: 1,
         unitPrice: amount,
         totalAmount: amount,
-        paymentMethod: paymentMethod === 'Fiado' ? 'Efectivo' : paymentMethod,
+        paymentMethod,
+        ...(paymentMethodInferred ? { paymentMethodInferred: true } : {}),
         ...(clienteDictado
           ? {
               clienteDictado,
@@ -833,7 +928,8 @@ export function parseVoiceTextToStructuredOperations(
         quantity: 1,
         unitPrice: amount,
         totalAmount: amount,
-        paymentMethod: paymentMethod === 'Fiado' ? 'Efectivo' : paymentMethod,
+        paymentMethod,
+        ...(paymentMethodInferred ? { paymentMethodInferred: true } : {}),
         ...(proveedor ? { proveedor } : {}),
         ...(comprobante ? { comprobante } : {}),
         confianza: faltantes.length > 0 ? 0.62 : 0.9,
@@ -848,7 +944,10 @@ export function parseVoiceTextToStructuredOperations(
         /\b(?:fiado|fiao|cuenta\s*corriente|anot[aá](?:le)?)\s+(?:a|para)\s+(?:la\s+se[ñn]ora\s+|el\s+se[ñn]or\s+|do[ñn]a\s+|don\s+)?[A-Za-zÁÉÍÓÚáéíóúÑñ]+/gi,
         ' '
       )
-      .replace(/\b(?:venta\s+de|vend[ií]|anot[aá]|registr[aá])\b/gi, ' ')
+      .replace(
+        /(?<![\p{L}])(?:venta\s+de|vend[ií]|anot[aá](?:me|melo|le)?|registr[aá](?:me)?|carg[aá](?:me)?|agreg[aá](?:me)?)(?![\p{L}])/giu,
+        ' '
+      )
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -861,12 +960,15 @@ export function parseVoiceTextToStructuredOperations(
     let quantity = 1;
     let body = sizeProtected;
     const qtyPackMatch = sizeProtected.match(
-      /^(\d+)\s+(pack|six|caj[oó]n(?:es)?|docenas?)\s+(?:de\s+)?(.+)$/i
+      /^(\d+(?:\.\d+)?)\s+(pack|six|caj[oó]n(?:es)?|docenas?)\s+(?:de\s+)?(.+)$/i
     );
-    const qtySimpleMatch = sizeProtected.match(/^(\d+)\s+(.+)$/);
+    const qtyUnitMatch = sizeProtected.match(
+      new RegExp(`^(\\d+(?:\\.\\d+)?)\\s*(${MEASURE_UNIT})\\s+(?:de\\s+)?(.+)$`, 'i')
+    );
+    const qtySimpleMatch = sizeProtected.match(/^(\d+(?:\.\d+)?)\s+(.+)$/);
 
     if (qtyPackMatch) {
-      const baseQty = Math.max(1, Number.parseInt(qtyPackMatch[1], 10));
+      const baseQty = Math.max(0.001, Number(qtyPackMatch[1]));
       const unitWord = qtyPackMatch[2].toLowerCase();
       const ratioKey = unitWord.startsWith('pack') || unitWord === 'six'
         ? 'pack'
@@ -874,12 +976,18 @@ export function parseVoiceTextToStructuredOperations(
         ? 'docena'
         : 'cajon';
       const unitsPerPack = config.envaseRatios[ratioKey] || 1;
-      quantity = baseQty;
+      quantity = roundQuantity(baseQty);
       body = `${qtyPackMatch[2]} de ${qtyPackMatch[3]} (x${unitsPerPack} u.)`;
+    } else if (qtyUnitMatch) {
+      const candidateQty = Number(qtyUnitMatch[1]);
+      if (candidateQty > 0 && candidateQty <= 10_000) {
+        quantity = roundQuantity(candidateQty);
+        body = qtyUnitMatch[3];
+      }
     } else if (qtySimpleMatch) {
-      const candidateQty = Number.parseInt(qtySimpleMatch[1], 10);
+      const candidateQty = Number(qtySimpleMatch[1]);
       if (candidateQty > 0 && candidateQty <= 200) {
-        quantity = candidateQty;
+        quantity = roundQuantity(candidateQty);
         body = qtySimpleMatch[2];
       }
     }
@@ -932,6 +1040,7 @@ export function parseVoiceTextToStructuredOperations(
       unitPrice,
       totalAmount: Math.round(quantity * unitPrice * 100) / 100,
       paymentMethod,
+      ...(paymentMethodInferred ? { paymentMethodInferred: true } : {}),
       ...(clienteDictado
         ? {
             clienteDictado,
@@ -967,9 +1076,10 @@ export function structuredOpToParsedDraft(op: StructuredVoiceOperation): ParsedS
   return {
     productName: op.productName,
     category: op.category,
-    quantity: Math.max(1, Math.round(op.quantity || 1)),
+    quantity: Math.max(0.001, Math.round((Number(op.quantity) || 1) * 1000) / 1000),
     unitPrice: Math.max(0, Number(op.unitPrice) || 0),
     paymentMethod: op.tipo === 'fiado' ? 'Fiado' : op.paymentMethod,
+    ...(op.paymentMethodInferred ? { paymentMethodInferred: true } : {}),
     entryType,
     operationType: op.tipo,
     ...(op.clienteDictado && normalizeClientDictated(op.clienteDictado)

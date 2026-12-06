@@ -7,9 +7,13 @@
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
-    "deploy": "vite build && npx wrangler deploy",
-    "db:init:local": "npx wrangler d1 execute tukiosco-db --local --file=./schema-d1.sql",
-    "db:init:remote": "npx wrangler d1 execute tukiosco-db --remote --file=./schema-d1.sql",
+    "deploy": "vite build && wrangler deploy",
+    "deploy:dry": "vite build && wrangler deploy --dry-run",
+    "db:init:local": "wrangler d1 execute tukiosco-db --local --file=./schema-d1.sql",
+    "db:init:remote": "wrangler d1 execute tukiosco-db --remote --file=./schema-d1.sql",
+    "db:export": "wrangler d1 export tukiosco-db --remote --output=backup.sql",
+    "cf:login": "wrangler login",
+    "cf:whoami": "wrangler whoami",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit"
@@ -32,9 +36,10 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "wrangler": "^4.171.0"
   }
 }

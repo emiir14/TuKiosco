@@ -5,11 +5,14 @@ import type { WorkerEnv } from './env';
 import {
   bytesToBase64,
   signSessionToken,
-  verifyPassword,
   verifySessionToken,
   verifyWhatsappSignature,
   type TokenPayload,
 } from './crypto';
+import {
+  hashPasswordWithEnv,
+  verifyPasswordWithEnv,
+} from './passwordHasher';
 import {
   activateTenantWhatsappAndReward,
   createNotification,
@@ -69,6 +72,18 @@ import {
   filterWhisperHallucinations,
   normalizeArgentineNumbersAndUnits,
 } from '../src/lib/voicePostprocess';
+import { fetchCloudflareUsage } from './cloudflareUsage';
+import {
+  estimateTextTokens,
+  getDailyUsage,
+  getWhatsappMonthStats,
+  nextUtcMidnight,
+  nextUtcMonthStart,
+  recordUsage,
+  recordWhatsappInbound,
+  utcDay,
+  utcMonth,
+} from './usageStore';
 import {
   canDeleteSaleItem,
   canEditSaleItem,
@@ -81,6 +96,9 @@ import type {
   SaleEntryType,
   SaleSource,
   SubscriptionStatus,
+  UsageMetricView,
+  UsageOverview,
+  UsageProviderView,
   UserRole,
 } from '../src/types';
 
@@ -194,6 +212,48 @@ async function requireAuth(c: AppContext, next: Next): Promise<Response | void> 
   await next();
 }
 
+const USAGE_ADMIN_PROFILE_ID = 'usage_admin';
+
+function usageTokenSecret(env: WorkerEnv): string {
+  return `${env.SESSION_SECRET?.trim() || ''}::usage-admin`;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  if (aBytes.length !== bBytes.length) return false;
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i++) {
+    diff |= aBytes[i] ^ bBytes[i];
+  }
+  return diff === 0;
+}
+
+function isUsagePanelConfigured(env: WorkerEnv): boolean {
+  return Boolean(
+    env.USAGE_ADMIN_USER?.trim() &&
+      env.USAGE_ADMIN_PASSWORD?.trim() &&
+      env.SESSION_SECRET?.trim()
+  );
+}
+
+async function requireUsageAuth(c: AppContext, next: Next): Promise<Response | void> {
+  if (!isUsagePanelConfigured(c.env)) {
+    return c.json({ error: 'Panel de consumos no configurado.' }, 503);
+  }
+  const header = c.req.header('authorization');
+  const token = header?.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) {
+    return c.json({ error: 'Sesión no iniciada' }, 401);
+  }
+  const decoded = await verifySessionToken(token, usageTokenSecret(c.env));
+  if (!decoded || decoded.profileId !== USAGE_ADMIN_PROFILE_ID) {
+    return c.json({ error: 'Sesión inválida o expirada' }, 401);
+  }
+  await next();
+}
+
 async function enforceSameOrigin(c: AppContext, next: Next): Promise<Response | void> {
   const origin = c.req.header('origin');
   const host =
@@ -235,6 +295,7 @@ app.get('/robots.txt', (c) => {
       'Allow: /privacidad',
       'Disallow: /api/',
       'Disallow: /panel',
+      'Disallow: /consumos',
       '',
       `Sitemap: ${baseUrl}/sitemap.xml`,
     ].join('\n'),
@@ -303,6 +364,370 @@ app.get('/api/health', async (c) => {
   });
 });
 
+// --- PRIVATE USAGE PANEL (/consumos) ---
+const USAGE_LIMITS = {
+  workersRequestsPerDay: 100_000,
+  workersCpuMsPerRequest: 10,
+  d1RowsReadPerDay: 5_000_000,
+  d1RowsWrittenPerDay: 100_000,
+  d1StorageBytes: 5 * 1024 * 1024 * 1024,
+  d1Databases: 10,
+  doRequestsPerDay: 100_000,
+  doDurationGbSecondsPerDay: 13_000,
+  groqWhisperRequestsPerDay: 2_000,
+  groqWhisperAudioSecondsPerDay: 28_800,
+  groqTextRequestsPerDay: 1_000,
+  groqTextTokensPerDay: 200_000,
+};
+
+function usageMetric(input: {
+  id: string;
+  label: string;
+  used: number;
+  limit: number | null;
+  unit: string;
+  resetAt: string | null;
+  resetLabel: string;
+  approximate?: boolean;
+  perInvocation?: boolean;
+  detail?: string;
+  note?: string;
+}): UsageMetricView {
+  const used = Number.isFinite(input.used) && input.used > 0 ? input.used : 0;
+  return {
+    id: input.id,
+    label: input.label,
+    used,
+    limit: input.limit,
+    unit: input.unit,
+    resetAt: input.resetAt,
+    resetLabel: input.resetLabel,
+    ...(input.approximate ? { approximate: true } : {}),
+    ...(input.perInvocation ? { perInvocation: true } : {}),
+    ...(input.detail ? { detail: input.detail } : {}),
+    ...(input.note ? { note: input.note } : {}),
+  };
+}
+
+function msLabel(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return `${String(rounded).replace('.', ',')} ms`;
+}
+
+function worstUsageStatus(
+  metrics: UsageMetricView[]
+): 'ok' | 'warning' | 'critical' {
+  let status: 'ok' | 'warning' | 'critical' = 'ok';
+  for (const metric of metrics) {
+    if (!metric.limit || metric.limit <= 0) continue;
+    const percent = (metric.used / metric.limit) * 100;
+    if (percent >= 90) return 'critical';
+    if (percent >= 70) status = 'warning';
+  }
+  return status;
+}
+
+app.post('/api/usage/login', enforceSameOrigin, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  if (!isUsagePanelConfigured(c.env)) {
+    return c.json({ error: 'Panel de consumos no configurado.' }, 503);
+  }
+
+  const body = await readJsonBody(c);
+  const username = clampText(body.username, 120);
+  const password = typeof body.password === 'string' ? body.password : '';
+  const expectedUser = c.env.USAGE_ADMIN_USER?.trim() || '';
+  const expectedPassword = c.env.USAGE_ADMIN_PASSWORD?.trim() || '';
+
+  const ok =
+    constantTimeStringEqual(username, expectedUser) &&
+    constantTimeStringEqual(password, expectedPassword);
+  if (!ok) {
+    return c.json({ error: 'Usuario o contraseña incorrectos.' }, 401);
+  }
+
+  const token = await signSessionToken(
+    {
+      profileId: USAGE_ADMIN_PROFILE_ID,
+      tenantId: 'usage_admin',
+      role: 'owner',
+    },
+    usageTokenSecret(c.env)
+  );
+  return c.json({ token, user: expectedUser });
+});
+
+app.get('/api/usage/overview', requireUsageAuth, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const now = new Date();
+  const day = utcDay(now);
+  const month = utcMonth(now);
+  const dayReset = nextUtcMidnight(now);
+  const monthReset = nextUtcMonthStart(now);
+
+  const [groqUsage, metaUsage, whatsappStats, cloudflare] = await Promise.all([
+    getDailyUsage(c.env.DB, 'groq', day),
+    getDailyUsage(c.env.DB, 'meta', day),
+    getWhatsappMonthStats(c.env.DB, month),
+    fetchCloudflareUsage(c.env),
+  ]);
+
+  const averageWorkerCpuMs =
+    cloudflare.workers.requests > 0
+      ? cloudflare.workers.cpuTimeMs / cloudflare.workers.requests
+      : 0;
+  const totalWorkerCpuMs =
+    cloudflare.workers.cpuTimeMs + cloudflare.workers.startupCpuMs;
+  const startupCpuShare =
+    totalWorkerCpuMs > 0
+      ? Math.min(
+          100,
+          (cloudflare.workers.startupCpuMs / totalWorkerCpuMs) * 100
+        )
+      : 0;
+  const workerCpuDetail =
+    cloudflare.workers.requests > 0
+      ? [
+          `p95 ${msLabel(cloudflare.workers.cpuP95Ms)}`,
+          `p99 ${msLabel(cloudflare.workers.cpuP99Ms)}`,
+          `máx ${msLabel(cloudflare.workers.cpuMaxMs)}`,
+          startupCpuShare > 0
+            ? `arranque en frío ${Math.round(startupCpuShare)}% del CPU total`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : 'Sin invocaciones registradas hoy.';
+
+  const cloudflareMetrics: UsageMetricView[] = [
+    usageMetric({
+      id: 'workers_requests',
+      label: 'Workers · solicitudes',
+      used: cloudflare.workers.requests,
+      limit: USAGE_LIMITS.workersRequestsPerDay,
+      unit: 'solicitudes',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'workers_cpu',
+      label: 'Workers · CPU promedio por solicitud',
+      used: averageWorkerCpuMs,
+      limit: USAGE_LIMITS.workersCpuMsPerRequest,
+      unit: 'ms',
+      resetAt: null,
+      resetLabel: 'Por invocación',
+      approximate: true,
+      perInvocation: true,
+      detail: workerCpuDetail,
+      note: 'El plan gratuito permite 10 ms de CPU por invocación, no un cupo diario. Cloudflare tolera picos aislados; si se repiten, corta la ejecución (error 1102).',
+    }),
+    usageMetric({
+      id: 'workers_errors',
+      label: 'Workers · errores',
+      used: cloudflare.workers.errors,
+      limit: null,
+      unit: 'errores',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+      note: 'Incluye ejecuciones cortadas por límite de CPU (error 1102).',
+    }),
+    usageMetric({
+      id: 'd1_rows_read',
+      label: 'D1 · filas leídas',
+      used: cloudflare.d1.rowsRead,
+      limit: USAGE_LIMITS.d1RowsReadPerDay,
+      unit: 'filas',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'd1_rows_written',
+      label: 'D1 · filas escritas',
+      used: cloudflare.d1.rowsWritten,
+      limit: USAGE_LIMITS.d1RowsWrittenPerDay,
+      unit: 'filas',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'd1_storage',
+      label: 'D1 · almacenamiento total',
+      used: cloudflare.d1.databaseSizeBytes,
+      limit: USAGE_LIMITS.d1StorageBytes,
+      unit: 'bytes',
+      resetAt: null,
+      resetLabel: 'No se reinicia',
+      note: 'Suma de todas las bases D1 de la cuenta.',
+    }),
+    usageMetric({
+      id: 'd1_databases',
+      label: 'D1 · bases de datos',
+      used: cloudflare.d1.databases,
+      limit: USAGE_LIMITS.d1Databases,
+      unit: 'bases',
+      resetAt: null,
+      resetLabel: 'No se reinicia',
+    }),
+    usageMetric({
+      id: 'do_requests',
+      label: 'Durable Objects · solicitudes',
+      used: cloudflare.durableObjects.requests,
+      limit: USAGE_LIMITS.doRequestsPerDay,
+      unit: 'solicitudes',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'do_duration',
+      label: 'Durable Objects · duración',
+      used: cloudflare.durableObjects.durationSeconds,
+      limit: null,
+      unit: 's',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+      note: 'Informativo. El límite gratuito es 13.000 GB-s/día.',
+    }),
+    usageMetric({
+      id: 'do_storage',
+      label: 'Durable Objects · almacenamiento',
+      used: cloudflare.durableObjects.storedBytes,
+      limit: null,
+      unit: 'bytes',
+      resetAt: null,
+      resetLabel: 'No se reinicia',
+    }),
+  ];
+
+  const groqMetrics: UsageMetricView[] = [
+    usageMetric({
+      id: 'groq_whisper_requests',
+      label: 'Whisper · solicitudes',
+      used: groqUsage.whisper_requests || 0,
+      limit: USAGE_LIMITS.groqWhisperRequestsPerDay,
+      unit: 'solicitudes',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'groq_whisper_audio',
+      label: 'Whisper · segundos de audio',
+      used: groqUsage.whisper_audio_seconds || 0,
+      limit: USAGE_LIMITS.groqWhisperAudioSecondsPerDay,
+      unit: 's',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'groq_text_requests',
+      label: 'Texto · solicitudes',
+      used: groqUsage.text_requests || 0,
+      limit: USAGE_LIMITS.groqTextRequestsPerDay,
+      unit: 'solicitudes',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'groq_text_tokens',
+      label: 'Texto · tokens',
+      used: groqUsage.text_tokens || 0,
+      limit: USAGE_LIMITS.groqTextTokensPerDay,
+      unit: 'tokens',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+      approximate: true,
+      note: 'Estimado desde el texto enviado; Groq no expone un contador diario.',
+    }),
+  ];
+
+  const metaMetrics: UsageMetricView[] = [
+    usageMetric({
+      id: 'meta_inbound_today',
+      label: 'Mensajes recibidos hoy',
+      used: metaUsage.inbound_messages || 0,
+      limit: null,
+      unit: 'mensajes',
+      resetAt: dayReset,
+      resetLabel: 'Diario · 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'meta_inbound_month',
+      label: 'Mensajes recibidos este mes',
+      used: whatsappStats.messages,
+      limit: null,
+      unit: 'mensajes',
+      resetAt: monthReset,
+      resetLabel: 'Mensual · día 1 00:00 UTC',
+    }),
+    usageMetric({
+      id: 'meta_senders_month',
+      label: 'Remitentes únicos este mes',
+      used: whatsappStats.senders,
+      limit: null,
+      unit: 'remitentes',
+      resetAt: monthReset,
+      resetLabel: 'Mensual · día 1 00:00 UTC',
+    }),
+  ];
+
+  const providers: UsageProviderView[] = [
+    {
+      id: 'cloudflare',
+      name: 'Cloudflare',
+      source: cloudflare.available ? 'API GraphQL' : 'Sin datos',
+      available: cloudflare.available,
+      status: cloudflare.available
+        ? worstUsageStatus(cloudflareMetrics)
+        : 'unknown',
+      notes: cloudflare.available
+        ? [
+            'Datos del día UTC actual leídos de la API de Cloudflare.',
+            'El almacenamiento y la cantidad de bases D1 son totales, no diarios.',
+            'El CPU de Workers se evalúa por invocación (10 ms en el plan gratuito), no como cupo diario.',
+          ]
+        : [cloudflare.reason || 'No se pudo leer el consumo de Cloudflare.'],
+      metrics: cloudflareMetrics,
+    },
+    {
+      id: 'groq',
+      name: 'Groq',
+      source: 'Medición local',
+      available: true,
+      status: worstUsageStatus(groqMetrics),
+      notes: [
+        'Cada transcripción o análisis de texto exitoso suma 1 solicitud en esta tabla.',
+        'Los tokens de texto son una estimación: Groq no ofrece un contador diario público.',
+        'Los límites gratuitos se reinician todos los días a las 00:00 UTC.',
+      ],
+      metrics: groqMetrics,
+    },
+    {
+      id: 'meta',
+      name: 'WhatsApp · Meta',
+      source: 'Medición local',
+      available: true,
+      status: 'ok',
+      notes: [
+        'Meta no cobra los mensajes que el cliente envía al negocio.',
+        'El bot no responde, así que no genera conversaciones de pago.',
+        'Los mensajes y remitentes se cuentan localmente en D1.',
+      ],
+      metrics: metaMetrics,
+    },
+  ];
+
+  const overview: UsageOverview = {
+    generatedAt: now.toISOString(),
+    day,
+    month,
+    monthlyCostUsd: 0,
+    costNote:
+      'Costo estimado del mes: USD 0. Si un proveedor supera su límite gratuito, puede bloquear el servicio o empezar a cobrar.',
+    providers,
+  };
+  return c.json(overview);
+});
+
 // --- AUTH ---
 app.post('/api/auth/register', enforceSameOrigin, async (c) => {
   try {
@@ -327,14 +752,18 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
       );
     }
 
-    const { tenant, profile } = await createTenantAndOwner(c.env.DB, {
-      kioscoName,
-      ownerName,
-      email,
-      password,
-      whatsappPhone,
-      referralCode,
-    });
+    const { tenant, profile } = await createTenantAndOwner(
+      c.env.DB,
+      {
+        kioscoName,
+        ownerName,
+        email,
+        password,
+        whatsappPhone,
+        referralCode,
+      },
+      (plainPassword) => hashPasswordWithEnv(c.env, plainPassword)
+    );
 
     const token = await signSessionToken(
       {
@@ -366,7 +795,10 @@ app.post('/api/auth/login', enforceSameOrigin, async (c) => {
   }
 
   const stored = await findProfileByEmail(c.env.DB, email);
-  if (!stored || !(await verifyPassword(password, stored.passwordHash))) {
+  if (
+    !stored ||
+    !(await verifyPasswordWithEnv(c.env, password, stored.passwordHash))
+  ) {
     return c.json({ error: 'Email o contraseña incorrectos.' }, 401);
   }
 
@@ -504,16 +936,20 @@ app.post('/api/tenants/profiles', requireAuth, enforceSameOrigin, async (c) => {
     return c.json({ error: 'La contraseña debe tener entre 6 y 128 caracteres.' }, 400);
   }
   try {
-    const created = await createSubProfile(c.env.DB, {
-      tenantId: auth.tenantId,
-      fullName,
-      email,
-      password,
-      role: role === 'owner' ? 'owner' : 'operador',
-      whatsappPhone,
-      shiftStart,
-      shiftEnd,
-    });
+    const created = await createSubProfile(
+      c.env.DB,
+      {
+        tenantId: auth.tenantId,
+        fullName,
+        email,
+        password,
+        role: role === 'owner' ? 'owner' : 'operador',
+        whatsappPhone,
+        shiftStart,
+        shiftEnd,
+      },
+      (plainPassword) => hashPasswordWithEnv(c.env, plainPassword)
+    );
     await createNotification(c.env.DB, {
       tenantId: auth.tenantId,
       title: 'Nuevo usuario en el equipo',
@@ -723,6 +1159,11 @@ app.post('/api/transcribe', requireAuth, enforceSameOrigin, async (c) => {
       }
     );
 
+    await Promise.all([
+      recordUsage(c.env.DB, 'groq', 'whisper_requests', 1),
+      recordUsage(c.env.DB, 'groq', 'whisper_audio_seconds', groqRes.audioSeconds),
+    ]);
+
     const noHallucinations = filterWhisperHallucinations(groqRes.text);
     const withGlossary = applyDomainGlossary(noHallucinations, voiceConfig.glossary);
     const { normalizedText } = normalizeArgentineNumbersAndUnits(withGlossary);
@@ -756,6 +1197,18 @@ app.post('/api/transcribe', requireAuth, enforceSameOrigin, async (c) => {
       operations = extracted.operations;
       cleanedText = extracted.cleanedText;
       engine = extracted.engine;
+    }
+
+    if (engine === 'groq_llama') {
+      await Promise.all([
+        recordUsage(c.env.DB, 'groq', 'text_requests', 1),
+        recordUsage(
+          c.env.DB,
+          'groq',
+          'text_tokens',
+          estimateTextTokens(cleanedText.length)
+        ),
+      ]);
     }
 
     const nextDailyPct =
@@ -835,6 +1288,17 @@ app.post('/api/sales/parse-text', requireAuth, enforceSameOrigin, async (c) => {
       voiceConfig,
       c.env.GROQ_API_KEY
     );
+    if (result.engine === 'groq_llama') {
+      await Promise.all([
+        recordUsage(c.env.DB, 'groq', 'text_requests', 1),
+        recordUsage(
+          c.env.DB,
+          'groq',
+          'text_tokens',
+          estimateTextTokens(result.cleanedText.length)
+        ),
+      ]);
+    }
     return c.json({
       cleanedText: result.cleanedText,
       operations: result.operations,
@@ -882,7 +1346,9 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
       .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
       .map((d) => {
         const rawQty = Number(d.quantity);
-        const safeQty = Number.isFinite(rawQty) ? Math.min(10_000, Math.max(1, Math.round(rawQty))) : 1;
+        const safeQty = Number.isFinite(rawQty)
+          ? Math.min(10_000, Math.max(0.001, Math.round(rawQty * 1000) / 1000))
+          : 1;
         const rawPrice = Number(d.unitPrice);
         const safePrice = Number.isFinite(rawPrice) ? Math.min(100_000_000, Math.max(0, rawPrice)) : 0;
         const category = VALID_CATEGORIES.has(d.category as ProductCategory)
@@ -901,6 +1367,7 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
           quantity: safeQty,
           unitPrice: safePrice,
           paymentMethod,
+          ...(d.paymentMethodInferred === true ? { paymentMethodInferred: true } : {}),
           entryType,
           ...(typeof d.operationType === 'string' && d.operationType.length <= 40
             ? { operationType: d.operationType as ParsedSaleDraft['operationType'] }
@@ -1046,6 +1513,14 @@ app.patch('/api/tenant/voice-settings', requireAuth, enforceSameOrigin, async (c
   if (typeof body.monthlyBudgetUsd === 'number' && Number.isFinite(body.monthlyBudgetUsd)) {
     patch.monthlyBudgetUsd = Math.min(5000, Math.max(0.1, body.monthlyBudgetUsd));
   }
+  if (
+    body.defaultPaymentMethod === 'Efectivo' ||
+    body.defaultPaymentMethod === 'Mercado Pago' ||
+    body.defaultPaymentMethod === 'Transferencia' ||
+    body.defaultPaymentMethod === 'Tarjeta'
+  ) {
+    patch.defaultPaymentMethod = body.defaultPaymentMethod;
+  }
   if (body.envaseRatios && typeof body.envaseRatios === 'object') {
     const rawRatios = body.envaseRatios as Record<string, unknown>;
     const cleanRatios: Record<string, number> = {};
@@ -1165,7 +1640,10 @@ app.patch('/api/sales/:id', requireAuth, enforceSameOrigin, async (c) => {
     safePatch.category = body.category as ProductCategory;
   }
   if (typeof body.quantity === 'number' && Number.isFinite(body.quantity) && body.quantity > 0) {
-    safePatch.quantity = Math.min(10_000, Math.round(body.quantity));
+    safePatch.quantity = Math.min(
+      10_000,
+      Math.max(0.001, Math.round(body.quantity * 1000) / 1000)
+    );
   }
   if (typeof body.unitPrice === 'number' && Number.isFinite(body.unitPrice) && body.unitPrice >= 0) {
     safePatch.unitPrice = Math.min(100_000_000, body.unitPrice);
@@ -1303,6 +1781,11 @@ async function processWhatsappWebhookEvent(
   const message = change?.messages?.[0];
   const fromPhone = message?.from || '';
 
+  if (message && fromPhone) {
+    // Best-effort self-metering for the private /consumos panel.
+    await recordWhatsappInbound(env.DB, fromPhone).catch(() => undefined);
+  }
+
   const resolved = await resolveWhatsappSenderForWebhook(
     env.DB,
     fromPhone,
@@ -1324,6 +1807,7 @@ async function processWhatsappWebhookEvent(
 
   let transcript = '';
   let source: SaleSource = 'whatsapp_texto';
+  let lastWhisperSeconds = 0;
   const groqKey = env.GROQ_API_KEY;
 
   if (message.type === 'text' && message.text?.body) {
@@ -1335,7 +1819,10 @@ async function processWhatsappWebhookEvent(
       transcript = await transcribeAudioWithGroq(
         String(message.audio.base64),
         String(message.audio.mime_type || 'audio/ogg'),
-        groqKey
+        groqKey,
+        (result) => {
+          lastWhisperSeconds = result.audioSeconds;
+        }
       );
     } else if (message.audio?.id && env.WHATSAPP_ACCESS_TOKEN && isGroqConfigured(groqKey)) {
       const mediaMeta = await fetch(
@@ -1362,7 +1849,10 @@ async function processWhatsappWebhookEvent(
             transcript = await transcribeAudioWithGroq(
               bytesToBase64(bytes),
               metaJson.mime_type || 'audio/ogg',
-              groqKey
+              groqKey,
+              (result) => {
+                lastWhisperSeconds = result.audioSeconds;
+              }
             );
           }
         }
@@ -1371,12 +1861,34 @@ async function processWhatsappWebhookEvent(
   }
 
   if (transcript.trim()) {
+    if (source === 'whatsapp_audio') {
+      await Promise.all([
+        recordUsage(env.DB, 'groq', 'whisper_requests', 1),
+        recordUsage(
+          env.DB,
+          'groq',
+          'whisper_audio_seconds',
+          lastWhisperSeconds || 1
+        ),
+      ]);
+    }
     const tenantVoiceConfig = await getKioscoVoiceConfig(env.DB, tenant.id);
-    const { items: drafts } = await parseSalesWithGroqOrLocal(
+    const { items: drafts, engine } = await parseSalesWithGroqOrLocal(
       transcript,
       tenantVoiceConfig,
       groqKey
     );
+    if (engine === 'groq_llama') {
+      await Promise.all([
+        recordUsage(env.DB, 'groq', 'text_requests', 1),
+        recordUsage(
+          env.DB,
+          'groq',
+          'text_tokens',
+          estimateTextTokens(transcript.length)
+        ),
+      ]);
+    }
     if (drafts.length > 0) {
       await insertSalesItems(env.DB, {
         tenantId: tenant.id,
@@ -1587,12 +2099,20 @@ app.post('/api/support', requireAuth, enforceSameOrigin, async (c) => {
 // Fallback for Cloudflare Workers Static Assets (SPA routing handled by wrangler.jsonc)
 app.all('*', async (c) => {
   if (c.env.ASSETS) {
-    return c.env.ASSETS.fetch(c.req.raw);
+    const res = await c.env.ASSETS.fetch(c.req.raw);
+    if (c.req.path === '/consumos' || c.req.path.startsWith('/consumos/')) {
+      const headers = new Headers(res.headers);
+      headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      headers.set('Cache-Control', 'no-store');
+      return new Response(res.body, { status: res.status, headers });
+    }
+    return res;
   }
   return c.json({ error: 'Not found' }, 404);
 });
 
 export { app as workerApp };
+export { PasswordHasher } from './passwordHasher';
 
 export default {
   fetch: (request: Request, env: WorkerEnv, ctx: ExecutionContext) =>

@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   referred_by_tenant_id TEXT,
   referral_bonus_months INTEGER NOT NULL DEFAULT 0,
   whatsapp_activated INTEGER NOT NULL DEFAULT 0,
+  data_version INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -42,10 +43,11 @@ CREATE TABLE IF NOT EXISTS sales_items (
   created_by_name TEXT NOT NULL,
   product_name TEXT NOT NULL,
   category TEXT NOT NULL DEFAULT 'Varios',
-  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  quantity REAL NOT NULL CHECK (quantity > 0),
   unit_price REAL NOT NULL CHECK (unit_price >= 0),
   total_price REAL NOT NULL CHECK (total_price >= 0),
   payment_method TEXT NOT NULL DEFAULT 'Efectivo',
+  payment_method_inferred INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL CHECK (source IN ('whatsapp_audio', 'whatsapp_texto', 'web_audio', 'web_texto', 'manual')),
   entry_type TEXT NOT NULL DEFAULT 'sale' CHECK (entry_type IN ('sale', 'expense', 'envase_cliente', 'cobro_fiado', 'devolucion_envases', 'compra')),
   operation_type TEXT,
@@ -143,3 +145,51 @@ CREATE TABLE IF NOT EXISTS processed_idempotency (
   created_at TEXT NOT NULL,
   PRIMARY KEY (tenant_id, idempotency_key)
 );
+
+-- Daily usage counters for the private /consumos panel.
+CREATE TABLE IF NOT EXISTS usage_daily (
+  day TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  value REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (day, provider, metric)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_daily_provider_day ON usage_daily (provider, day);
+
+-- Monthly unique WhatsApp senders (used to estimate service conversations).
+CREATE TABLE IF NOT EXISTS whatsapp_senders (
+  month TEXT NOT NULL,
+  sender_id TEXT NOT NULL,
+  message_count INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (month, sender_id)
+);
+
+-- Last rate-limit snapshot reported by external providers.
+CREATE TABLE IF NOT EXISTS usage_state (
+  provider TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, metric)
+);
+
+-- Rotating provider credentials (for example Cloudflare OAuth refresh token).
+CREATE TABLE IF NOT EXISTS provider_credentials (
+  provider TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Cheap change detection for the foreground dashboard sync.
+-- Single-line bodies: D1's remote SQL parser is sensitive to newlines inside
+-- trigger definitions.
+CREATE TRIGGER IF NOT EXISTS trg_sales_items_ai AFTER INSERT ON sales_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_sales_items_au AFTER UPDATE ON sales_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_sales_items_ad AFTER DELETE ON sales_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_notifications_ai AFTER INSERT ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_notifications_au AFTER UPDATE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_notifications_ad AFTER DELETE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END;

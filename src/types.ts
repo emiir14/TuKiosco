@@ -58,6 +58,8 @@ export interface VoiceGlossaryEntry {
   normalized: string;
 }
 
+export type AssumablePaymentMethod = Exclude<PaymentMethod, 'Fiado'>;
+
 export interface KioscoVoiceConfig {
   currency: CurrencyCode;
   envaseRatios: EnvaseRatiosConfig;
@@ -65,6 +67,8 @@ export interface KioscoVoiceConfig {
   audioRetentionDays: number;
   dailyBudgetUsd: number;
   monthlyBudgetUsd: number;
+  /** Medio de pago que se usa cuando el audio/texto no lo menciona. */
+  defaultPaymentMethod: AssumablePaymentMethod;
 }
 
 export interface VoiceUsageSummary {
@@ -99,6 +103,8 @@ export interface StructuredVoiceOperation {
   unitPrice: number;
   totalAmount: number;
   paymentMethod: PaymentMethod;
+  /** true cuando el medio de pago salió del valor por defecto, no de lo dictado. */
+  paymentMethodInferred?: boolean;
   clienteDictado?: string;
   clienteClave?: string;
   proveedor?: string;
@@ -121,6 +127,8 @@ export interface SaleItem {
   unitPrice: number;
   totalPrice: number;
   paymentMethod: PaymentMethod;
+  /** true cuando el medio de pago se asumió por defecto (no se dictó). */
+  paymentMethodInferred?: boolean;
   source: SaleSource;
   entryType?: SaleEntryType;
   operationType?: VoiceOperationType;
@@ -212,6 +220,8 @@ export interface ParsedSaleDraft {
   quantity: number;
   unitPrice: number;
   paymentMethod: PaymentMethod;
+  /** true cuando el medio de pago se asumió por defecto (no se dictó). */
+  paymentMethodInferred?: boolean;
   entryType?: SaleEntryType;
   operationType?: VoiceOperationType;
   customerName?: string;
@@ -222,6 +232,41 @@ export interface ParsedSaleDraft {
   rawTranscript?: string;
   correctedByUser?: boolean;
   confianza?: number;
+}
+
+export type UsageProviderId = 'cloudflare' | 'groq' | 'meta';
+
+export interface UsageMetricView {
+  id: string;
+  label: string;
+  used: number;
+  limit: number | null;
+  unit: string;
+  resetAt: string | null;
+  resetLabel: string;
+  approximate?: boolean;
+  perInvocation?: boolean;
+  detail?: string;
+  note?: string;
+}
+
+export interface UsageProviderView {
+  id: UsageProviderId;
+  name: string;
+  source: string;
+  available: boolean;
+  status: 'ok' | 'warning' | 'critical' | 'unknown';
+  notes: string[];
+  metrics: UsageMetricView[];
+}
+
+export interface UsageOverview {
+  generatedAt: string;
+  day: string;
+  month: string;
+  monthlyCostUsd: number;
+  costNote: string;
+  providers: UsageProviderView[];
 }
 
 export interface ArcaWaitlistEntry {

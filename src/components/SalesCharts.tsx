@@ -579,7 +579,9 @@ export function SalesCharts({
                             <p className="truncate text-[0.6875rem] text-muted-foreground">
                               {dateShort}
                               {cashier}
-                              {!envase ? ` · ${item.paymentMethod}` : ''}
+                              {!envase
+                                ? ` · ${item.paymentMethod}${item.paymentMethodInferred ? ' (asumido)' : ''}`
+                                : ''}
                               {envase ? (item.envaseReturned ? ' · Devuelto' : ' · Pendiente') : ''}
                             </p>
                           </div>

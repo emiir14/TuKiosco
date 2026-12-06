@@ -8,9 +8,11 @@ import {
   Plus,
   ShieldCheck,
   Trash2,
+  Wallet,
 } from 'lucide-react';
 import { DEFAULT_ENVASE_RATIOS } from '../lib/voicePostprocess';
 import type {
+  AssumablePaymentMethod,
   CurrencyCode,
   EnvaseUnitAlias,
   KioscoVoiceConfig,
@@ -39,6 +41,7 @@ interface VoiceSettingsPanelProps {
   groqConfigured: boolean;
   onSaveConfig: (patch: Partial<KioscoVoiceConfig>) => Promise<void>;
   onOpenFiados?: () => void;
+  onOpenLegal?: (tab: 'terms' | 'privacy') => void;
 }
 
 export function VoiceSettingsPanel({
@@ -49,6 +52,7 @@ export function VoiceSettingsPanel({
   groqConfigured,
   onSaveConfig,
   onOpenFiados,
+  onOpenLegal,
 }: VoiceSettingsPanelProps) {
   const isOwner = userRole === 'owner';
   const [newHeard, setNewHeard] = useState('');
@@ -61,6 +65,9 @@ export function VoiceSettingsPanel({
   const [retentionDays, setRetentionDays] = useState(config.audioRetentionDays);
   const [dailyBudget, setDailyBudget] = useState(config.dailyBudgetUsd);
   const [monthlyBudget, setMonthlyBudget] = useState(config.monthlyBudgetUsd);
+  const [defaultPaymentMethod, setDefaultPaymentMethod] = useState<AssumablePaymentMethod>(
+    config.defaultPaymentMethod || 'Efectivo'
+  );
 
   useEffect(() => {
     setCurrency(config.currency);
@@ -68,12 +75,14 @@ export function VoiceSettingsPanel({
     setRetentionDays(config.audioRetentionDays);
     setDailyBudget(config.dailyBudgetUsd);
     setMonthlyBudget(config.monthlyBudgetUsd);
+    setDefaultPaymentMethod(config.defaultPaymentMethod || 'Efectivo');
   }, [
     config.currency,
     config.envaseRatios,
     config.audioRetentionDays,
     config.dailyBudgetUsd,
     config.monthlyBudgetUsd,
+    config.defaultPaymentMethod,
   ]);
 
   useEffect(() => {
@@ -246,6 +255,57 @@ export function VoiceSettingsPanel({
       {/* SECCIÓN: VOZ Y GLOSARIO */}
       {activeSection === 'voz' && (
         <div className="space-y-5">
+          <Card className="space-y-4 p-4 sm:p-6">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                <Wallet className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-foreground sm:text-base">
+                  Medio de pago cuando no lo dictás
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Si el audio o el texto no menciona cómo pagó el cliente, se usa este medio y la
+                  venta queda marcada como “asumido” para que la puedas revisar.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-end sm:justify-between">
+              <div className="w-full sm:max-w-xs">
+                <FieldLabel htmlFor="default-payment">Medio por defecto</FieldLabel>
+                <Select
+                  id="default-payment"
+                  disabled={!isOwner}
+                  value={defaultPaymentMethod}
+                  onChange={(e) =>
+                    setDefaultPaymentMethod(e.target.value as AssumablePaymentMethod)
+                  }
+                >
+                  <option value="Efectivo">Efectivo</option>
+                  <option value="Mercado Pago">Mercado Pago</option>
+                  <option value="Transferencia">Transferencia</option>
+                  <option value="Tarjeta">Tarjeta</option>
+                </Select>
+              </div>
+
+              <Button
+                type="button"
+                variant="secondary"
+                size="md"
+                disabled={!isOwner || saving}
+                onClick={() =>
+                  savePatch(
+                    { defaultPaymentMethod },
+                    `Listo: si no dictás el medio, usamos ${defaultPaymentMethod}.`
+                  )
+                }
+              >
+                Guardar medio
+              </Button>
+            </div>
+          </Card>
+
           <Card className="space-y-4 p-4 sm:p-6">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3">
@@ -458,9 +518,24 @@ export function VoiceSettingsPanel({
           </div>
 
           <p className="text-xs leading-relaxed text-muted-foreground">
-            La transcripción procesa tu audio en Groq Whisper (EE. UU.) sin entrenamiento ni
-            guardado automático de operaciones: toda carga requiere tu confirmación en mostrador.
+            La transcripción procesa tu audio en <strong>Groq Whisper (EE. UU.)</strong> solo para
+            convertirlo en operaciones; el audio crudo no se guarda en el servidor y ninguna venta
+            se guarda sin tu confirmación. El permiso de micrófono lo administra tu navegador y
+            podés revocarlo cuando quieras.
           </p>
+
+          {onOpenLegal && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => onOpenLegal('privacy')}
+              className="self-start"
+            >
+              <span>Ver Política de Privacidad</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          )}
 
           <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-end sm:justify-between">
             <div className="w-full sm:max-w-xs">

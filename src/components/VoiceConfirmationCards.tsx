@@ -6,7 +6,6 @@ import {
   CheckCheck,
   Pencil,
   RotateCcw,
-  ShieldAlert,
   Trash2,
   UserCheck,
 } from 'lucide-react';
@@ -24,8 +23,7 @@ import type {
   VoiceOperationType,
 } from '../types';
 import { Button } from './ui/Button';
-import { Modal } from './ui/Modal';
-import { AlertBanner, Badge, Card, FieldLabel, Input, Select } from './ui/Surface';
+import { Badge, Card, FieldLabel, Input, Select } from './ui/Surface';
 
 const OP_LABELS: Record<VoiceOperationType, string> = {
   venta: 'Venta',
@@ -191,6 +189,9 @@ export function VoiceConfirmationCards({
                         Falta: {op.faltantes.join(', ')}
                       </Badge>
                     )}
+                    {op.paymentMethodInferred && op.tipo !== 'fiado' && (
+                      <Badge variant="warning">Medio asumido</Badge>
+                    )}
                     {op.confianza < 0.7 && op.faltantes.length === 0 && (
                       <Badge variant="warning">Confianza baja · fijate bien</Badge>
                     )}
@@ -203,7 +204,9 @@ export function VoiceConfirmationCards({
                   <p className="mt-0.5 text-[0.6875rem] text-muted-foreground">
                     {isEnvase
                       ? `${op.quantity} envase(s) · ${op.clienteDictado || 'Sin cliente'}`
-                      : `${formatARS(op.totalAmount, currency)} · ${op.paymentMethod}`}
+                      : `${formatARS(op.totalAmount, currency)} · ${op.paymentMethod}${
+                          op.paymentMethodInferred ? ' (asumido)' : ''
+                        }`}
                   </p>
                 </div>
 
@@ -340,11 +343,15 @@ export function VoiceConfirmationCards({
                       <Input
                         id={`op-qty-${op.tempId}`}
                         type="number"
-                        inputMode="numeric"
-                        min={1}
+                        inputMode="decimal"
+                        min={0.001}
+                        step="0.01"
                         value={op.quantity}
                         onChange={(e) => {
-                          const qty = Math.max(1, Math.round(Number(e.target.value) || 1));
+                          const qty = Math.max(
+                            0.001,
+                            Math.round((Number(e.target.value) || 1) * 1000) / 1000
+                          );
                           const nextMissing = op.faltantes.filter((f) => f !== 'cantidad');
                           onUpdateOperation(op.tempId, {
                             quantity: qty,
@@ -401,6 +408,7 @@ export function VoiceConfirmationCards({
                         onChange={(e) =>
                           onUpdateOperation(op.tempId, {
                             paymentMethod: e.target.value as PaymentMethod,
+                            paymentMethodInferred: false,
                           })
                         }
                       >
@@ -515,62 +523,5 @@ export function UndoRecentConfirmBanner({
         <span className="font-mono-num">Deshacer ({secondsLeft}s)</span>
       </button>
     </div>
-  );
-}
-
-interface GroqConsentModalProps {
-  open: boolean;
-  retentionDays: number;
-  onAccept: () => void;
-  onDecline: () => void;
-}
-
-export function GroqConsentModal({
-  open,
-  retentionDays,
-  onAccept,
-  onDecline,
-}: GroqConsentModalProps) {
-  return (
-    <Modal
-      open={open}
-      onClose={onDecline}
-      title="Antes de dictar por primera vez"
-      subtitle="Autorizá el micrófono una sola vez para usar el anotador por voz."
-      titleId="groq-consent-title"
-      closeLabel="Cancelar"
-      size="sm"
-      footer={
-        <>
-          <Button variant="secondary" size="sm" onClick={onDecline}>
-            Solo escribir por ahora
-          </Button>
-          <Button variant="primary" size="sm" onClick={onAccept}>
-            Entendido, habilitar micrófono
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-3.5 text-xs leading-relaxed text-muted-foreground">
-        <AlertBanner tone="info">
-          <div className="flex items-start gap-2">
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>
-              Para entender lo que hablás con máxima precisión en el mostrador, enviamos el audio
-              al servicio de transcripción <strong>Groq Whisper</strong> (servidores en EE. UU.).
-            </span>
-          </div>
-        </AlertBanner>
-        <p>
-          • Ninguna operación se guarda sola en tu caja: siempre te mostramos la tarjeta para{' '}
-          <strong className="text-foreground">confirmar, editar o descartar</strong>.
-        </p>
-        <p>
-          • Podés ajustar la retención de registros (actualmente{' '}
-          <strong className="font-mono-num text-foreground">{retentionDays} días</strong>) o
-          exportar/borrar datos de un cliente desde Configuración.
-        </p>
-      </div>
-    </Modal>
   );
 }

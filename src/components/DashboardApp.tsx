@@ -108,7 +108,6 @@ import { SalesTablesView } from './SalesTablesView';
 import { SummaryConfigurator } from './SummaryConfigurator';
 import { UsersPanel } from './UsersPanel';
 import {
-  GroqConsentModal,
   UndoRecentConfirmBanner,
   VoiceConfirmationCards,
 } from './VoiceConfirmationCards';
@@ -335,7 +334,6 @@ export function DashboardApp({
     expiresAtMs: number;
   } | null>(null);
   const recentSignaturesRef = useRef<Map<string, number>>(new Map());
-  const [showConsentModal, setShowConsentModal] = useState(false);
   const [managingCustomer, setManagingCustomer] = useState<{
     customerName: string;
     customerKey: string;
@@ -1080,16 +1078,6 @@ export function DashboardApp({
   }
   processQueuedAudioJobRef.current = processQueuedAudioJob;
 
-  function hasAcceptedGroqConsent(): boolean {
-    try {
-      return (
-        window.localStorage.getItem(`tukiosco_groq_consent_${session.profile.id}`) === 'accepted'
-      );
-    } catch {
-      return false;
-    }
-  }
-
   async function startAudioRecording() {
     if (isPaused) {
       setCaptureFeedback({
@@ -1099,11 +1087,6 @@ export function DashboardApp({
       return;
     }
     if (isRecording || isOpeningMicRef.current || processingAudio) return;
-
-    if (!hasAcceptedGroqConsent()) {
-      setShowConsentModal(true);
-      return;
-    }
 
     setCaptureFeedback(null);
     setLowLevelWarning(false);
@@ -3581,6 +3564,7 @@ export function DashboardApp({
                       groqConfigured={groqConfigured}
                       onSaveConfig={handleSaveVoiceConfig}
                       onOpenFiados={() => setActiveTab('sales')}
+                      onOpenLegal={onOpenLegal}
                     />
                   )}
                 </div>
@@ -3791,13 +3775,18 @@ export function DashboardApp({
                 <Input
                   id="edit-qty"
                   type="number"
-                  min={1}
+                  inputMode="decimal"
+                  min={0.001}
+                  step="0.01"
                   required
                   value={editDraft.quantity}
                   onChange={(e) =>
                     setEditDraft({
                       ...editDraft,
-                      quantity: Math.max(1, Number(e.target.value) || 1),
+                      quantity: Math.max(
+                        0.001,
+                        Math.round((Number(e.target.value) || 1) * 1000) / 1000
+                      ),
                     })
                   }
                   className="font-mono-num"
@@ -3840,6 +3829,11 @@ export function DashboardApp({
                 <option value="Tarjeta">Tarjeta</option>
                 <option value="Fiado">Fiado</option>
               </Select>
+              {editingSale?.paymentMethodInferred && (
+                <p className="mt-1 text-[0.6875rem] text-amber-600 dark:text-amber-400">
+                  Este medio se asumió porque no lo dictaste. Al guardar queda confirmado.
+                </p>
+              )}
             </div>
           </form>
         )}
@@ -4150,25 +4144,6 @@ export function DashboardApp({
           </form>
         </div>
       </Modal>
-
-      {/* First-Dictation Groq Audio Consent Modal */}
-      <GroqConsentModal
-        open={showConsentModal}
-        retentionDays={voiceConfig.audioRetentionDays}
-        onAccept={() => {
-          try {
-            window.localStorage.setItem(
-              `tukiosco_groq_consent_${session.profile.id}`,
-              'accepted'
-            );
-          } catch {
-            // ignore
-          }
-          setShowConsentModal(false);
-          void startAudioRecording();
-        }}
-        onDecline={() => setShowConsentModal(false)}
-      />
 
       {/* Offline / Error Audio Queue Modal */}
       <Modal

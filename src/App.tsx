@@ -12,6 +12,9 @@ const LegalPage = lazy(() =>
 const NotFoundPage = lazy(() =>
   import('./components/NotFoundPage').then((m) => ({ default: m.NotFoundPage }))
 );
+const UsageDashboard = lazy(() =>
+  import('./components/UsageDashboard').then((m) => ({ default: m.UsageDashboard }))
+);
 import {
   applyThemeToDocument,
   getStoredDarkMode,
@@ -33,6 +36,7 @@ const KNOWN_PUBLIC_PATHS = new Set([
   '/terminos',
   '/privacidad',
   '/panel',
+  '/consumos',
 ]);
 
 export default function App() {
@@ -95,6 +99,18 @@ export default function App() {
 
     const ogUrl = document.querySelector('meta[property="og:url"]');
     if (ogUrl) ogUrl.setAttribute('content', fullUrl);
+
+    const robotsMeta = document.querySelector('meta[name="robots"]');
+    if (normalizedPath === '/consumos') {
+      document.title = 'Consumos internos — TuKiosco';
+      if (robotsMeta) {
+        robotsMeta.setAttribute('content', 'noindex, nofollow, noarchive');
+      }
+      return;
+    }
+    if (robotsMeta) {
+      robotsMeta.setAttribute('content', 'index, follow, max-image-preview:large');
+    }
 
     if (isLegalPage) {
       const seoTitle =
@@ -178,7 +194,14 @@ export default function App() {
 
   return (
     <>
-      {session ? (
+      {normalizedPath === '/consumos' ? (
+        <Suspense fallback={<div className="min-h-screen bg-background" />}>
+          <UsageDashboard
+            darkMode={darkMode}
+            onToggleTheme={handleToggleDarkMode}
+          />
+        </Suspense>
+      ) : session ? (
         <Suspense
           fallback={
             <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">

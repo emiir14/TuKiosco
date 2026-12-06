@@ -1164,3 +1164,41 @@ test('sanitizeExcelCell neutralizes formula injection payloads including leading
   assert.equal(sanitizeExcelCell('Coca Cola 500ml'), 'Coca Cola 500ml');
   assert.equal(sanitizeExcelCell(null), '');
 });
+
+test('payment method is taken from the config only when the transcript does not mention it', async () => {
+  const {
+    DEFAULT_KIOSCO_VOICE_CONFIG,
+    parseVoiceTextToStructuredOperations,
+    structuredOpToParsedDraft,
+  } = await import('./voicePostprocess');
+
+  const assumed = parseSaleTranscript('2 cocas 500ml a 1800', {
+    defaultPaymentMethod: 'Mercado Pago',
+  });
+  assert.equal(assumed.length, 1);
+  assert.equal(assumed[0].paymentMethod, 'Mercado Pago');
+  assert.equal(assumed[0].paymentMethodInferred, true);
+
+  const explicit = parseSaleTranscript('2 cocas 500ml a 1800 por transferencia');
+  assert.equal(explicit[0].paymentMethod, 'Transferencia');
+  assert.equal(explicit[0].paymentMethodInferred, undefined);
+
+  const ops = parseVoiceTextToStructuredOperations('2 cocas 500ml a 1800', {
+    ...DEFAULT_KIOSCO_VOICE_CONFIG,
+    defaultPaymentMethod: 'Tarjeta',
+  }).operations;
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].paymentMethod, 'Tarjeta');
+  assert.equal(ops[0].paymentMethodInferred, true);
+
+  const explicitOps = parseVoiceTextToStructuredOperations(
+    '2 cocas 500ml a 1800 en efectivo',
+    DEFAULT_KIOSCO_VOICE_CONFIG
+  ).operations;
+  assert.equal(explicitOps[0].paymentMethod, 'Efectivo');
+  assert.equal(explicitOps[0].paymentMethodInferred, undefined);
+
+  const draft = structuredOpToParsedDraft(ops[0]);
+  assert.equal(draft.paymentMethod, 'Tarjeta');
+  assert.equal(draft.paymentMethodInferred, true);
+});

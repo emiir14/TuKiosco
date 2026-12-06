@@ -3,11 +3,28 @@
   "name": "tukiosco",
   "main": "worker/index.ts",
   "compatibility_date": "2026-01-15",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PASSWORD_HASHER",
+        "class_name": "PasswordHasher"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PasswordHasher"]
+    }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/robots.txt", "/sitemap.xml", "/llm.txt", "/llms.txt"]
+    "run_worker_first": ["/api/*", "/robots.txt", "/sitemap.xml", "/llm.txt", "/llms.txt", "/consumos"]
   },
   "d1_databases": [
     {
@@ -17,7 +34,9 @@
     }
   ],
   "vars": {
-    "SUPPORT_WHATSAPP_PHONE": "5491100000000",
-    "SUPPORT_EMAIL": "emirderespaldo@gmail.com"
+    "APP_URL": "https://tukiosco.dashboardsis.workers.dev",
+    "SUPPORT_WHATSAPP_PHONE": "5493517887715",
+    "SUPPORT_EMAIL": "emirderespaldo@gmail.com",
+    "CLOUDFLARE_ACCOUNT_ID": "c9b3141135917789810f6064c39c2a15"
   }
 }

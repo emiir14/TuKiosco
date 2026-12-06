@@ -1,4 +1,8 @@
-import { parseSaleTranscript, inferCategory, detectPaymentMethod } from '../src/lib/salesParser';
+import {
+  parseSaleTranscript,
+  inferCategory,
+  detectExplicitPaymentMethod,
+} from '../src/lib/salesParser';
 import {
   buildWhisperPrompt,
   DEFAULT_KIOSCO_VOICE_CONFIG,
@@ -19,6 +23,8 @@ import { base64ToBytes } from './crypto';
 
 const GROQ_BASE = 'https://api.groq.com/openai/v1';
 const GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
+// Available on the Groq Free plan. llama-3.3-70b-versatile is Enterprise-only.
+const GROQ_CHAT_MODEL = 'openai/gpt-oss-120b';
 // Groq Whisper large-v3-turbo pricing: $0.04 per audio hour with a 10-second minimum billed duration per request
 const GROQ_WHISPER_USD_PER_HOUR = 0.04;
 export const GROQ_WHISPER_MIN_BILLED_SECONDS = 10;
@@ -323,9 +329,11 @@ export async function transcribeAudioChunkWithGroq(
 export async function transcribeAudioWithGroq(
   audioBase64: string,
   mimeType: string = 'audio/webm',
-  apiKey?: string
+  apiKey?: string,
+  onResult?: (result: GroqTranscriptionResult) => void
 ): Promise<string> {
   const result = await transcribeAudioChunkWithGroq(audioBase64, mimeType, { apiKey });
+  onResult?.(result);
   return result.text;
 }
 
@@ -356,14 +364,16 @@ export async function extractStructuredOperations(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'llama-3.3-70b-versatile',
+        model: GROQ_CHAT_MODEL,
         temperature: 0.05,
         response_format: { type: 'json_object' },
+        // GPT-OSS requires parsed/hidden reasoning when using JSON mode.
+        reasoning_format: 'hidden',
         messages: [
           {
             role: 'system',
             content:
-              'Sos un extractor estricto para un kiosco argentino (español rioplatense). Convertí la transcripción normalizada en JSON con clave "operations": array de objetos con { "tipo": "venta"|"fiado"|"cobro_fiado"|"prestamo_envases"|"devolucion_envases"|"pago_proveedor"|"compra"|"gasto", "textoCrudo": string, "productName": string, "category": "Bebidas"|"Golosinas"|"Cigarrillos"|"Snacks"|"Almacén"|"Varios", "quantity": number, "unitPrice": number, "paymentMethod": "Efectivo"|"Mercado Pago"|"Transferencia"|"Tarjeta"|"Fiado", "clienteDictado"?: string, "proveedor"?: string, "comprobante"?: string, "envaseTipo"?: string, "confianza": number (0..1), "faltantes": string[] }. REGLAS DURAS: 1) Nunca inventes precios, montos, cantidades ni nombres de clientes que no estén dichos; si falta el monto o el cliente, poné 0 y agregá "monto" o "cliente" en "faltantes" con confianza < 0.7. 2) Solo los clientes pueden deber envases ("prestamo_envases" o "devolucion_envases"); jamás crees deudas de envases a proveedores. 3) Conservá literal el nombre dictado del cliente en "clienteDictado". 4) "cobro_fiado" es cuando un cliente paga parcial o totalmente su fiado. 5) "pago_proveedor" admite comprobante (Factura/Remito) en "comprobante" y nombre en "proveedor". 6) "compra" es recepción de mercadería con remito. 7) "gasto" es gasto suelto de caja.',
+              'Sos un extractor estricto para un kiosco argentino (español rioplatense). Convertí la transcripción normalizada en JSON con clave "operations": array de objetos con { "tipo": "venta"|"fiado"|"cobro_fiado"|"prestamo_envases"|"devolucion_envases"|"pago_proveedor"|"compra"|"gasto", "textoCrudo": string, "productName": string, "category": "Bebidas"|"Golosinas"|"Cigarrillos"|"Snacks"|"Almacén"|"Varios", "quantity": number, "unitPrice": number, "paymentMethod": "Efectivo"|"Mercado Pago"|"Transferencia"|"Tarjeta"|"Fiado"|null (null si no se mencionó), "clienteDictado"?: string, "proveedor"?: string, "comprobante"?: string, "envaseTipo"?: string, "confianza": number (0..1), "faltantes": string[] }. REGLAS DURAS: 1) Nunca inventes precios, montos, cantidades ni nombres de clientes que no estén dichos; si falta el monto o el cliente, poné 0 y agregá "monto" o "cliente" en "faltantes" con confianza < 0.7. 2) Solo los clientes pueden deber envases ("prestamo_envases" o "devolucion_envases"); jamás crees deudas de envases a proveedores. 3) Conservá literal el nombre dictado del cliente en "clienteDictado". 4) "cobro_fiado" es cuando un cliente paga parcial o totalmente su fiado. 5) "pago_proveedor" admite comprobante (Factura/Remito) en "comprobante" y nombre en "proveedor". 6) "compra" es recepción de mercadería con remito. 7) "gasto" es gasto suelto de caja. 8) Si la transcripción NO menciona explícitamente el medio de pago, poné "paymentMethod": null; nunca asumas "Efectivo". No agregues "medioPago" a "faltantes".',
           },
           {
             role: 'user',
@@ -416,13 +426,33 @@ export async function extractStructuredOperations(
         const category = VALID_CATEGORIES.includes(op.category as ProductCategory)
           ? (op.category as ProductCategory)
           : inferCategory(productName);
-        const paymentMethod: PaymentMethod =
-          tipo === 'fiado'
-            ? 'Fiado'
-            : VALID_PAYMENTS.includes(op.paymentMethod as PaymentMethod)
-            ? (op.paymentMethod as PaymentMethod)
-            : detectPaymentMethod(op.textoCrudo || deterministic.cleanedText);
-        const quantity = Math.max(1, Math.round(Number(op.quantity) || 1));
+        const configDefaultPayment = config.defaultPaymentMethod || 'Efectivo';
+        const explicitPayment = detectExplicitPaymentMethod(
+          op.textoCrudo || deterministic.cleanedText
+        );
+        const llmPayment = VALID_PAYMENTS.includes(op.paymentMethod as PaymentMethod)
+          ? (op.paymentMethod as PaymentMethod)
+          : null;
+        let paymentMethod: PaymentMethod;
+        let paymentMethodInferred = false;
+        if (tipo === 'fiado') {
+          paymentMethod = 'Fiado';
+        } else if (explicitPayment) {
+          paymentMethod = explicitPayment;
+        } else if (llmPayment && llmPayment !== 'Efectivo') {
+          paymentMethod = llmPayment;
+        } else {
+          paymentMethod = configDefaultPayment;
+          paymentMethodInferred = true;
+        }
+        if (tipo !== 'fiado' && paymentMethod === 'Fiado') {
+          paymentMethod = configDefaultPayment;
+          paymentMethodInferred = true;
+        }
+        const rawQuantity = Number(op.quantity);
+        const quantity = Number.isFinite(rawQuantity) && rawQuantity > 0
+          ? Math.round(rawQuantity * 1000) / 1000
+          : 1;
         const unitPrice =
           tipo === 'prestamo_envases' || tipo === 'devolucion_envases'
             ? 0
@@ -462,8 +492,8 @@ export async function extractStructuredOperations(
           quantity,
           unitPrice,
           totalAmount: Math.round(quantity * unitPrice * 100) / 100,
-          paymentMethod:
-            tipo !== 'fiado' && paymentMethod === 'Fiado' ? 'Efectivo' : paymentMethod,
+          paymentMethod,
+          ...(paymentMethodInferred ? { paymentMethodInferred: true } : {}),
           ...(clienteDictado
             ? {
                 clienteDictado,
@@ -479,6 +509,29 @@ export async function extractStructuredOperations(
       });
 
     if (normalized.length === 0) {
+      return {
+        cleanedText: deterministic.cleanedText,
+        operations: deterministic.operations,
+        engine: 'deterministic_parser',
+      };
+    }
+
+    // GPT-OSS sometimes drops the price on short single-item phrases like
+    // "alfajor jorgito a 4000 pesos" (quantity/unitPrice = 0). When the local
+    // parser found exactly one operation with a price, trust it instead of
+    // storing a sale with a zero amount.
+    const singleGroqOp = normalized.length === 1 ? normalized[0] : undefined;
+    const singleLocalOp =
+      deterministic.operations.length === 1 ? deterministic.operations[0] : undefined;
+    if (
+      singleGroqOp &&
+      singleGroqOp.unitPrice <= 0 &&
+      singleGroqOp.tipo !== 'prestamo_envases' &&
+      singleGroqOp.tipo !== 'devolucion_envases' &&
+      singleGroqOp.tipo !== 'compra' &&
+      singleLocalOp &&
+      singleLocalOp.unitPrice > 0
+    ) {
       return {
         cleanedText: deterministic.cleanedText,
         operations: deterministic.operations,
@@ -524,7 +577,7 @@ export async function parseSalesWithGroqOrLocal(
   }
 
   return {
-    items: parseSaleTranscript(clean),
+    items: parseSaleTranscript(clean, { defaultPaymentMethod: config.defaultPaymentMethod }),
     engine: 'local_parser',
   };
 }

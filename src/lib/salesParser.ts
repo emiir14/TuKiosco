@@ -59,15 +59,28 @@ export function inferCategory(productName: string): ProductCategory {
   return 'Varios';
 }
 
-export function detectPaymentMethod(text: string): PaymentMethod {
+/**
+ * Devuelve el medio de pago SOLO si el texto lo menciona explícitamente.
+ * Si no se dijo nada, devuelve null para que el llamador aplique el default
+ * configurado por el kiosco (y marque la venta como "asumida").
+ */
+export function detectExplicitPaymentMethod(text: string): PaymentMethod | null {
   const lower = text.toLowerCase();
   if (/(mercado\s*pago|mp\b|qr)/.test(lower)) return 'Mercado Pago';
   if (/(transferencia|transf|alias|cbu|cvu|uala|ualá|brubank|naranja\s*x|modo)/.test(lower)) {
     return 'Transferencia';
   }
   if (/(tarjeta|debito|débito|credito|crédito|posnet)/.test(lower)) return 'Tarjeta';
+  if (/(efectivo|cash|billete)/.test(lower)) return 'Efectivo';
   if (/(fiado|fiao|cuenta\s*corriente|anotado)/.test(lower)) return 'Fiado';
-  return 'Efectivo';
+  return null;
+}
+
+export function detectPaymentMethod(
+  text: string,
+  fallback: PaymentMethod = 'Efectivo'
+): PaymentMethod {
+  return detectExplicitPaymentMethod(text) ?? fallback;
 }
 
 export function detectExpenseEntry(text: string): boolean {
@@ -247,12 +260,17 @@ function parseEnvaseSegment(
   };
 }
 
-export function parseSaleTranscript(transcript: string): ParsedSaleDraft[] {
+export function parseSaleTranscript(
+  transcript: string,
+  options: { defaultPaymentMethod?: PaymentMethod } = {}
+): ParsedSaleDraft[] {
   const cleanInput = transcript.trim();
   if (!cleanInput) return [];
 
+  const fallbackPayment = options.defaultPaymentMethod || 'Efectivo';
   const isGlobalExpense = detectExpenseEntry(cleanInput);
-  const globalPayment = detectPaymentMethod(cleanInput);
+  const explicitGlobalPayment = detectExplicitPaymentMethod(cleanInput);
+  const globalPayment = explicitGlobalPayment ?? fallbackPayment;
   const globalFiado = extractFiadoCustomer(cleanInput);
   const normalized = normalizeNumberTokens(cleanInput);
 
@@ -275,9 +293,9 @@ export function parseSaleTranscript(transcript: string): ParsedSaleDraft[] {
     const segmentFiado = extractFiadoCustomer(segment);
     const workingSegment = segmentFiado.strippedText;
 
-    const detectedSegPayment = detectPaymentMethod(segment);
-    const segmentPayment =
-      detectedSegPayment !== 'Efectivo' ? detectedSegPayment : globalPayment;
+    const explicitSegPayment = detectExplicitPaymentMethod(segment);
+    const segmentPayment = explicitSegPayment ?? globalPayment;
+    const paymentMethodInferred = !explicitSegPayment && !explicitGlobalPayment;
 
     const customerName =
       segmentPayment === 'Fiado'
@@ -296,12 +314,17 @@ export function parseSaleTranscript(transcript: string): ParsedSaleDraft[] {
     let body = withoutLeadVerbs;
 
     // For expenses like "pagué 15000 de hielo", do NOT treat 15000 as quantity!
-    const qtyMatch = !isSegmentExpense ? withoutLeadVerbs.match(/^(\d+)\s+(.+)$/) : null;
+    const qtyMatch = !isSegmentExpense
+      ? withoutLeadVerbs.match(/^(\d+(?:[.,]\d+)?)\s+(.+)$/)
+      : null;
     if (qtyMatch) {
-      const parsedQty = Number.parseInt(qtyMatch[1], 10);
-      if (parsedQty > 0 && parsedQty <= 200) {
-        quantity = parsedQty;
-        body = qtyMatch[2];
+      const parsedQty = Number.parseFloat(qtyMatch[1].replace(',', '.'));
+      if (parsedQty > 0 && parsedQty <= 10_000) {
+        quantity = Math.round(parsedQty * 1000) / 1000;
+        body = qtyMatch[2].replace(
+          /^(?:kilos?|kilogramos?|kg|litros?|lts?|lt|mililitros?|ml|cc|gramos?|grs?|gr)\s+(?:de\s+)?/i,
+          ''
+        );
       }
     }
 
@@ -372,12 +395,14 @@ export function parseSaleTranscript(transcript: string): ParsedSaleDraft[] {
       continue;
     }
 
+    const forcedFallback = isSegmentExpense && segmentPayment === 'Fiado';
     items.push({
       productName,
       category: isSegmentExpense ? 'Varios' : inferCategory(productName),
       quantity,
       unitPrice,
-      paymentMethod: isSegmentExpense && segmentPayment === 'Fiado' ? 'Efectivo' : segmentPayment,
+      paymentMethod: forcedFallback ? fallbackPayment : segmentPayment,
+      ...((paymentMethodInferred || forcedFallback) ? { paymentMethodInferred: true } : {}),
       entryType: isSegmentExpense ? 'expense' : 'sale',
       ...(customerName ? { customerName } : {}),
     });

@@ -70,7 +70,7 @@ export function formatSaleNotification(item: SaleItem): NotificationDraft {
   if (item.entryType === 'expense') {
     return {
       title: 'Nuevo gasto / proveedor',
-      body: `Se anotó proveedor / gasto: ${item.productName} (-${amount}) en ${item.paymentMethod}${item.comprobante ? ` · ${item.comprobante}` : ''}`,
+      body: `Se anotó proveedor / gasto: ${item.productName} (-${amount}) en ${item.paymentMethod}${item.paymentMethodInferred ? ' (asumido)' : ''}${item.comprobante ? ` · ${item.comprobante}` : ''}`,
       category: 'supplier',
       targetTab: 'sales',
       amountLabel: `-${amount}`,
@@ -90,7 +90,7 @@ export function formatSaleNotification(item: SaleItem): NotificationDraft {
 
   return {
     title: 'Nueva venta registrada',
-    body: `${actor} vendió ${item.quantity}x ${item.productName} (${amount}) · ${item.paymentMethod}`,
+    body: `${actor} vendió ${item.quantity}x ${item.productName} (${amount}) · ${item.paymentMethod}${item.paymentMethodInferred ? ' (asumido)' : ''}`,
     category: 'sale',
     targetTab: 'sales',
     amountLabel: `+${amount}`,

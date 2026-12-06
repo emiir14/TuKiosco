@@ -444,6 +444,15 @@ export function SalesTablesView({
                           </p>
                           <p className="mt-0.5 text-xs text-muted-foreground">
                             {fmt(item.unitPrice)} c/u · {item.paymentMethod}
+                            {item.paymentMethodInferred ? (
+                              <span
+                                className="text-amber-600 dark:text-amber-400"
+                                title="No se dictó el medio de pago; se usó el valor por defecto."
+                              >
+                                {' '}
+                                · asumido
+                              </span>
+                            ) : null}
                             {item.fiadoPaid ? ` · Ex-fiado de ${item.customerName}` : ''}
                           </p>
                         </div>
@@ -532,6 +541,15 @@ export function SalesTablesView({
                           </td>
                           <td className="py-2.5 pr-3 text-xs text-foreground">
                             {item.paymentMethod}
+                            {item.paymentMethodInferred ? (
+                              <span
+                                className="text-amber-600 dark:text-amber-400"
+                                title="No se dictó el medio de pago; se usó el valor por defecto."
+                              >
+                                {' '}
+                                · asumido
+                              </span>
+                            ) : null}
                           </td>
                           <td className="py-2.5 pr-3 text-xs text-muted-foreground">
                             <p className="text-foreground">
@@ -944,6 +962,15 @@ export function SalesTablesView({
                           </td>
                           <td className="py-2.5 pr-3 text-xs text-foreground">
                             {item.paymentMethod}
+                            {item.paymentMethodInferred ? (
+                              <span
+                                className="text-amber-600 dark:text-amber-400"
+                                title="No se dictó el medio de pago; se usó el valor por defecto."
+                              >
+                                {' '}
+                                · asumido
+                              </span>
+                            ) : null}
                           </td>
                           <td className="py-2.5 pr-3 text-right font-mono-num font-semibold text-amber-600 dark:text-amber-400">
                             -{fmt(item.totalPrice)}
