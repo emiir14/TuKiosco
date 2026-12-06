@@ -137,7 +137,6 @@ import type {
   ProductCategory,
   SaleItem,
   StructuredVoiceOperation,
-  SubscriptionStatus,
   TenantInfo,
   TenantProfile,
   UserRole,
@@ -217,7 +216,6 @@ export function DashboardApp({
 
   // Subscription & Backup state
   const [subUpdating, setSubUpdating] = useState(false);
-  const [confirmPause, setConfirmPause] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [subFeedback, setSubFeedback] = useState<{
     type: 'success' | 'error';
@@ -587,6 +585,123 @@ export function DashboardApp({
       }
       meterAudioCtxRef.current?.close().catch(() => {});
     };
+  }, []);
+
+  // PC keyboard shortcuts in Modo Mostrador: Space / F2 for voice dictation, Enter to confirm pending cards
+  const counterShortcutsRef = useRef({
+    canUse: false,
+    isRecording: false,
+    isOpeningMic: false,
+    processingAudio: false,
+    submittingSale: false,
+    textInputEmpty: true,
+    hasConfirmableOps: false,
+    toggleDictation: () => {},
+    confirmPending: () => {},
+  });
+
+  counterShortcutsRef.current = {
+    canUse:
+      activeTab === 'counter' &&
+      !isPaused &&
+      !mobileMenuOpen &&
+      !editingSale &&
+      !showGuideModal &&
+      !showSupportModal &&
+      !showQueueModal &&
+      !showChangeCalcModal &&
+      !managingCustomer,
+    isRecording,
+    isOpeningMic,
+    processingAudio,
+    submittingSale,
+    textInputEmpty: textInput.trim().length === 0,
+    hasConfirmableOps:
+      pendingOps.length > 0 &&
+      !pendingOps.some((op) => op.faltantes.length > 0),
+    toggleDictation: () => {
+      if (isRecording || isOpeningMicRef.current) {
+        stopAudioRecording();
+      } else if (!processingAudio && !submittingSale) {
+        void startAudioRecording();
+      }
+    },
+    confirmPending: () => {
+      if (
+        pendingOps.length > 0 &&
+        !pendingOps.some((op) => op.faltantes.length > 0) &&
+        !submittingSale &&
+        !processingAudio &&
+        !isRecording &&
+        !isOpeningMicRef.current
+      ) {
+        void handleConfirmOperations(pendingOps);
+      }
+    },
+  };
+
+  useEffect(() => {
+    const handleCounterKeyDown = (e: KeyboardEvent) => {
+      const state = counterShortcutsRef.current;
+      if (!state.canUse || e.repeat || e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+
+      if (e.key === 'F2') {
+        if (!state.processingAudio && !state.submittingSale) {
+          e.preventDefault();
+          state.toggleDictation();
+        }
+        return;
+      }
+
+      if (e.code === 'Space' || e.key === ' ') {
+        if (e.shiftKey) return;
+        const isMicButton = Boolean(target?.closest('#counter-mic-button'));
+        const isInteractiveOrInput = Boolean(
+          target?.closest(
+            'input, textarea, select, button, a, [contenteditable="true"], [role="textbox"], [role="button"]'
+          )
+        );
+        if (isInteractiveOrInput && !isMicButton) {
+          return;
+        }
+        if (!state.processingAudio && !state.submittingSale) {
+          e.preventDefault();
+          state.toggleDictation();
+        }
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        if (
+          e.shiftKey ||
+          !state.hasConfirmableOps ||
+          state.submittingSale ||
+          state.processingAudio ||
+          state.isRecording ||
+          state.isOpeningMic
+        ) {
+          return;
+        }
+        if (target?.closest('button, a, textarea, select, [role="button"]')) {
+          return;
+        }
+        if (target?.id === 'quick-sale-input' && !state.textInputEmpty) {
+          return;
+        }
+        e.preventDefault();
+        state.confirmPending();
+      }
+    };
+
+    window.addEventListener('keydown', handleCounterKeyDown);
+    return () => window.removeEventListener('keydown', handleCounterKeyDown);
   }, []);
 
   const overviewFilter = useMemo(
@@ -1117,7 +1232,7 @@ export function DashboardApp({
         setCaptureFeedback({
           type: 'error',
           message:
-            'Soltaste antes de que abra el micrófono. Esperá un instante a ver "Grabando" o tocá una vez para empezar.',
+            'Se canceló antes de abrir el micrófono. Tocá una vez y esperá a ver "Grabando".',
         });
         return;
       }
@@ -1198,7 +1313,7 @@ export function DashboardApp({
         if (rawBlob.size < 256) {
           setCaptureFeedback({
             type: 'error',
-            message: 'Grabación demasiado corta. Mantené apretado el botón mientras hablás.',
+            message: 'Grabación demasiado corta. Hablá al menos 1 segundo antes de detener.',
           });
           return;
         }
@@ -1583,7 +1698,7 @@ export function DashboardApp({
     }
   }
 
-  async function handleSubscriptionChange(nextStatus: SubscriptionStatus) {
+  async function handleSubscriptionChange() {
     setSubUpdating(true);
     setSubFeedback(null);
     try {
@@ -1593,7 +1708,7 @@ export function DashboardApp({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${session.token}`,
         },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({ status: 'active' }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1609,13 +1724,9 @@ export function DashboardApp({
           tenant: data.tenant,
         });
       }
-      setConfirmPause(false);
       setSubFeedback({
         type: 'success',
-        message:
-          nextStatus === 'paused'
-            ? 'Tu servicio quedó pausado. Podés descargar toda tu información en Excel y renovar cuando quieras.'
-            : 'Servicio reactivado. Ya podés volver a cargar ventas normalmente.',
+        message: 'Servicio reactivado. Ya podés volver a cargar ventas normalmente.',
       });
     } catch {
       setSubFeedback({
@@ -2030,13 +2141,23 @@ export function DashboardApp({
             }`}
           >
             {!sidebarCollapsed && (
-              <button
-                type="button"
-                onClick={() => onOpenLegal('terms')}
-                className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-              >
-                Términos
-              </button>
+              <div className="flex items-center gap-2 text-muted-foreground">
+                <button
+                  type="button"
+                  onClick={() => onOpenLegal('terms')}
+                  className="underline-offset-2 hover:text-foreground hover:underline"
+                >
+                  Términos
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => onOpenLegal('privacy')}
+                  className="underline-offset-2 hover:text-foreground hover:underline"
+                >
+                  Privacidad
+                </button>
+              </div>
             )}
             <button
               type="button"
@@ -2596,6 +2717,7 @@ export function DashboardApp({
                     </div>
                     <div className="grid grid-cols-2 gap-2 sm:flex sm:shrink-0">
                       <Button
+                        id="counter-mic-button"
                         type="button"
                         variant={isRecording ? 'danger' : 'primary'}
                         size="md"
@@ -2635,7 +2757,15 @@ export function DashboardApp({
                             stopAudioRecording();
                           }
                         }}
-                        onClick={() => {
+                        onClick={(e) => {
+                          if (e.detail === 0) {
+                            if (isRecording || isOpeningMicRef.current) {
+                              stopAudioRecording();
+                            } else {
+                              void startAudioRecording();
+                            }
+                            return;
+                          }
                           if (isRecording && Date.now() - pointerDownAtRef.current <= 350) {
                             stopAudioRecording();
                           }
@@ -2652,7 +2782,7 @@ export function DashboardApp({
                           <>
                             <MicOff className="h-4 w-4" />
                             <span className="font-mono-num">
-                              Soltá ({Math.floor(recordingSeconds / 60)}:
+                              Detener ({Math.floor(recordingSeconds / 60)}:
                               {String(recordingSeconds % 60).padStart(2, '0')} / 03:00)
                             </span>
                           </>
@@ -2664,7 +2794,7 @@ export function DashboardApp({
                         ) : (
                           <>
                             <Mic className="h-4 w-4" />
-                            <span>Mantené para hablar</span>
+                            <span>Pulsá para hablar</span>
                           </>
                         )}
                       </Button>
@@ -2680,6 +2810,27 @@ export function DashboardApp({
                       </Button>
                     </div>
                   </form>
+
+                  <p className="mt-2 hidden flex-wrap items-center gap-x-3 gap-y-1 text-[0.6875rem] text-muted-foreground md:flex">
+                    <span>
+                      Atajos en PC:{' '}
+                      <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground">
+                        Espacio
+                      </kbd>{' '}
+                      o{' '}
+                      <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground">
+                        F2
+                      </kbd>{' '}
+                      para hablar / detener
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground">
+                        Enter
+                      </kbd>{' '}
+                      para confirmar tarjetas
+                    </span>
+                  </p>
 
                   {isRecording && (
                     <div className="mt-3 rounded-xl border border-primary/30 bg-primary/5 p-3">
@@ -3266,12 +3417,12 @@ export function DashboardApp({
                       </div>
                       <p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-muted-foreground sm:text-sm">
                         {isPaused
-                          ? 'No se están generando cobros nuevos ni permitiendo cargas sobre la caja, pero toda tu historia sigue guardada. Podés bajar tus datos completos en Excel ahora mismo o renovar cuando quieras volver a operar.'
-                          : 'Tu comercio recibe audios, carga ventas al instante y guarda tu historial sin límites. Si en algún momento decidís no seguir pagando, podés pausar el servicio sin perder tus registros.'}
+                          ? 'No se están permitiendo cargas nuevas sobre la caja, pero toda tu historia sigue guardada. Podés bajar tus datos completos en Excel ahora mismo o renovar para volver a operar.'
+                          : 'Tu comercio recibe audios, carga ventas al instante y guarda tu historial sin límites. Podés descargar tu respaldo completo en Excel en cualquier momento; si tu plan vence, la caja pasa a modo solo lectura sin borrar tus registros.'}
                       </p>
                       {isPaused && session.tenant.pausedAt && (
                         <p className="mt-1.5 font-mono-num text-[0.6875rem] text-muted-foreground">
-                          Pausado el{' '}
+                          Vencido el{' '}
                           {new Date(session.tenant.pausedAt).toLocaleDateString('es-AR')}
                         </p>
                       )}
@@ -3283,7 +3434,7 @@ export function DashboardApp({
                       variant="primary"
                       size="md"
                       disabled={subUpdating}
-                      onClick={() => handleSubscriptionChange('active')}
+                      onClick={() => handleSubscriptionChange()}
                     >
                       <PlayCircle className="h-4 w-4" />
                       <span>
@@ -3296,7 +3447,11 @@ export function DashboardApp({
 
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
                 {/* Full Excel Backup Card */}
-                <Card className="flex flex-col justify-between p-5 sm:p-6 lg:col-span-7">
+                <Card
+                  className={`flex flex-col justify-between p-5 sm:p-6 ${
+                    isPaused ? 'lg:col-span-7' : 'lg:col-span-12'
+                  }`}
+                >
                   <div>
                     <div className="flex items-start gap-3">
                       <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
@@ -3360,74 +3515,40 @@ export function DashboardApp({
                   </div>
                 </Card>
 
-                {/* Owner Billing Control Card */}
-                <Card className="flex flex-col justify-between p-5 sm:p-6 lg:col-span-5">
-                  <div>
-                    <h3 className="text-base font-semibold text-foreground">
-                      {isPaused ? 'Renovación flexible' : 'Si decidís dejar de pagar'}
-                    </h3>
-                    <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                      {isPaused
-                        ? 'Tu cuenta no se borra. Apenas quieras retomar el trabajo diario con tu equipo, reactivás el plan y recuperás la carga por voz y WhatsApp en el acto.'
-                        : 'Podés pausar el servicio cuando quieras sin permanencia. Tu caja pasa a modo solo lectura para que conserves acceso a tu respaldo en Excel y puedas renovar más adelante.'}
-                    </p>
-                  </div>
+                {/* Owner Renewal Card (shown only when subscription is expired/read-only) */}
+                {isPaused && (
+                  <Card className="flex flex-col justify-between p-5 sm:p-6 lg:col-span-5">
+                    <div>
+                      <h3 className="text-base font-semibold text-foreground">
+                        Renovación de cuenta
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                        Tu cuenta no se borra. Apenas renueves el plan, recuperás la carga por voz y WhatsApp en el acto.
+                      </p>
+                    </div>
 
-                  <div className="mt-5 border-t border-border pt-4">
-                    {!isOwner ? (
-                      <AlertBanner tone="info">
-                        Solo el perfil Dueño puede pausar o renovar la suscripción del comercio.
-                      </AlertBanner>
-                    ) : isPaused ? (
-                      <Button
-                        variant="primary"
-                        size="md"
-                        fullWidth
-                        disabled={subUpdating}
-                        onClick={() => handleSubscriptionChange('active')}
-                      >
-                        <PlayCircle className="h-4 w-4" />
-                        <span>
-                          {subUpdating ? 'Reactivando...' : 'Renovar cuando quiera · Reactivar ahora'}
-                        </span>
-                      </Button>
-                    ) : confirmPause ? (
-                      <div className="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs">
-                        <p className="font-medium text-foreground">
-                          ¿Confirmás pausar el servicio de {session.tenant.name}? No se borrarán tus
-                          ventas y podrás descargarlas en Excel o renovar luego.
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            variant="danger"
-                            size="sm"
-                            disabled={subUpdating}
-                            onClick={() => handleSubscriptionChange('paused')}
-                          >
-                            {subUpdating ? 'Pausando...' : 'Sí, pausar servicio'}
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => setConfirmPause(false)}
-                          >
-                            Cancelar
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <Button
-                        variant="secondary"
-                        size="md"
-                        fullWidth
-                        onClick={() => setConfirmPause(true)}
-                      >
-                        <PauseCircle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                        <span>Pausar servicio</span>
-                      </Button>
-                    )}
-                  </div>
-                </Card>
+                    <div className="mt-5 border-t border-border pt-4">
+                      {!isOwner ? (
+                        <AlertBanner tone="info">
+                          Solo el perfil Dueño puede renovar la suscripción del comercio.
+                        </AlertBanner>
+                      ) : (
+                        <Button
+                          variant="primary"
+                          size="md"
+                          fullWidth
+                          disabled={subUpdating}
+                          onClick={() => handleSubscriptionChange()}
+                        >
+                          <PlayCircle className="h-4 w-4" />
+                          <span>
+                            {subUpdating ? 'Reactivando...' : 'Renovar y reactivar ahora'}
+                          </span>
+                        </Button>
+                      )}
+                    </div>
+                  </Card>
+                )}
               </div>
             </motion.div>
           )}
@@ -3469,15 +3590,6 @@ export function DashboardApp({
                   'Controlá el consumo de transcripción, topes en USD y palabras propias del mostrador.',
                 icon: Mic,
               },
-              {
-                id: 'privacidad',
-                step: '04',
-                label: 'Privacidad',
-                title: 'Privacidad y retención de datos',
-                description:
-                  'Definí cuántos días se guardan los registros de audio y gestioná datos de clientes.',
-                icon: ShieldCheck,
-              },
             ];
             const activeZone =
               SETTINGS_SECTIONS.find((s) => s.id === settingsSection) || SETTINGS_SECTIONS[0];
@@ -3490,12 +3602,12 @@ export function DashboardApp({
                 transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
                 className="space-y-6"
               >
-                {/* Top Subtítulos Navigation: 2x2 comfortable touch grid on mobile, 4 columns on desktop */}
+                {/* Top Subtítulos Navigation: comfortable stacked/3-col responsive bar */}
                 <div className="space-y-3">
                   <div
                     role="tablist"
                     aria-label="Secciones de configuración"
-                    className="grid grid-cols-2 gap-1.5 rounded-xl border border-border bg-muted/45 p-1.5 sm:grid-cols-4"
+                    className="grid grid-cols-1 gap-1.5 rounded-xl border border-border bg-muted/45 p-1.5 sm:grid-cols-3"
                   >
                     {SETTINGS_SECTIONS.map((sec) => {
                       const Icon = sec.icon;
@@ -3563,8 +3675,6 @@ export function DashboardApp({
                       userRole={session.profile.role}
                       groqConfigured={groqConfigured}
                       onSaveConfig={handleSaveVoiceConfig}
-                      onOpenFiados={() => setActiveTab('sales')}
-                      onOpenLegal={onOpenLegal}
                     />
                   )}
                 </div>

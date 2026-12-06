@@ -1,12 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   Activity,
-  ArrowRight,
   BookA,
   Coins,
   Package,
   Plus,
-  ShieldCheck,
   Trash2,
   Wallet,
 } from 'lucide-react';
@@ -31,7 +29,7 @@ const ENVASE_LABELS: Array<{ key: EnvaseUnitAlias; label: string }> = [
   { key: 'sifon', label: 'Sifón (unidades)' },
 ];
 
-export type VoiceSettingsSection = 'envases' | 'voz' | 'privacidad';
+export type VoiceSettingsSection = 'envases' | 'voz';
 
 interface VoiceSettingsPanelProps {
   activeSection: VoiceSettingsSection;
@@ -40,8 +38,6 @@ interface VoiceSettingsPanelProps {
   userRole: UserRole;
   groqConfigured: boolean;
   onSaveConfig: (patch: Partial<KioscoVoiceConfig>) => Promise<void>;
-  onOpenFiados?: () => void;
-  onOpenLegal?: (tab: 'terms' | 'privacy') => void;
 }
 
 export function VoiceSettingsPanel({
@@ -51,8 +47,6 @@ export function VoiceSettingsPanel({
   userRole,
   groqConfigured,
   onSaveConfig,
-  onOpenFiados,
-  onOpenLegal,
 }: VoiceSettingsPanelProps) {
   const isOwner = userRole === 'owner';
   const [newHeard, setNewHeard] = useState('');
@@ -62,7 +56,6 @@ export function VoiceSettingsPanel({
 
   const [currency, setCurrency] = useState<CurrencyCode>(config.currency);
   const [ratios, setRatios] = useState({ ...DEFAULT_ENVASE_RATIOS, ...config.envaseRatios });
-  const [retentionDays, setRetentionDays] = useState(config.audioRetentionDays);
   const [dailyBudget, setDailyBudget] = useState(config.dailyBudgetUsd);
   const [monthlyBudget, setMonthlyBudget] = useState(config.monthlyBudgetUsd);
   const [defaultPaymentMethod, setDefaultPaymentMethod] = useState<AssumablePaymentMethod>(
@@ -72,14 +65,12 @@ export function VoiceSettingsPanel({
   useEffect(() => {
     setCurrency(config.currency);
     setRatios({ ...DEFAULT_ENVASE_RATIOS, ...config.envaseRatios });
-    setRetentionDays(config.audioRetentionDays);
     setDailyBudget(config.dailyBudgetUsd);
     setMonthlyBudget(config.monthlyBudgetUsd);
     setDefaultPaymentMethod(config.defaultPaymentMethod || 'Efectivo');
   }, [
     config.currency,
     config.envaseRatios,
-    config.audioRetentionDays,
     config.dailyBudgetUsd,
     config.monthlyBudgetUsd,
     config.defaultPaymentMethod,
@@ -498,99 +489,6 @@ export function VoiceSettingsPanel({
             )}
           </Card>
         </div>
-      )}
-
-      {/* SECCIÓN: PRIVACIDAD Y DATOS */}
-      {activeSection === 'privacidad' && (
-        <Card className="space-y-4 p-4 sm:p-6">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-              <ShieldCheck className="h-4 w-4" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-foreground sm:text-base">
-                Privacidad y retención de audios
-              </h3>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                Política configurable para grabaciones y datos personales de clientes fiados.
-              </p>
-            </div>
-          </div>
-
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            La transcripción procesa tu audio en <strong>Groq Whisper (EE. UU.)</strong> solo para
-            convertirlo en operaciones; el audio crudo no se guarda en el servidor y ninguna venta
-            se guarda sin tu confirmación. El permiso de micrófono lo administra tu navegador y
-            podés revocarlo cuando quieras.
-          </p>
-
-          {onOpenLegal && (
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => onOpenLegal('privacy')}
-              className="self-start"
-            >
-              <span>Ver Política de Privacidad</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          )}
-
-          <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-end sm:justify-between">
-            <div className="w-full sm:max-w-xs">
-              <FieldLabel htmlFor="retention-days">Retención de logs (días)</FieldLabel>
-              <Input
-                id="retention-days"
-                type="number"
-                min={1}
-                max={365}
-                disabled={!isOwner}
-                value={retentionDays}
-                onChange={(e) =>
-                  setRetentionDays(
-                    Math.min(365, Math.max(1, Math.round(Number(e.target.value) || 30)))
-                  )
-                }
-                className="font-mono-num"
-              />
-            </div>
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              disabled={!isOwner || saving}
-              onClick={() =>
-                savePatch(
-                  { audioRetentionDays: retentionDays },
-                  `Retención configurada en ${retentionDays} días.`
-                )
-              }
-            >
-              Guardar retención
-            </Button>
-          </div>
-
-          <div className="flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Para exportar o borrar todos los registros de un cliente específico (Ley 25.326),
-              ingresá a <strong>Ventas y Excel → Quién nos debe</strong> y tocá el ícono del
-              cliente.
-            </p>
-            {onOpenFiados && (
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={onOpenFiados}
-                className="shrink-0"
-              >
-                <span>Ir a Ventas y Fiados</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        </Card>
       )}
     </div>
   );

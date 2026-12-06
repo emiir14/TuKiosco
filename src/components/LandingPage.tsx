@@ -198,7 +198,7 @@ const FAQS = [
   },
   {
     q: '¿Qué pasa si algún día dejo de usar el servicio?',
-    a: 'No perdés ni un solo dato. Tu cuenta pasa a modo pausado con respaldo completo disponible para bajar toda tu historia en Excel cuando quieras, y si decidís volver retomás desde donde dejaste.',
+    a: 'No perdés ni un solo dato. Si dejás de renovar o finaliza tu período abonado, tu cuenta pasa a modo solo lectura con respaldo completo disponible para bajar toda tu historia en Excel cuando quieras.',
   },
   {
     q: '¿Ya emite facturas de ARCA?',

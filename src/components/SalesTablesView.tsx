@@ -90,7 +90,7 @@ export function SalesTablesView({
   onManageFiadoCustomer,
 }: SalesTablesViewProps) {
   const fmt = (amount: number) => formatARS(amount, currency);
-  const [periodPreset, setPeriodPreset] = useState<SalesPeriodPreset>('all');
+  const [periodPreset, setPeriodPreset] = useState<SalesPeriodPreset>('today');
   const [customFrom, setCustomFrom] = useState<string>(() => {
     const d = new Date();
     d.setDate(d.getDate() - 6);
@@ -160,10 +160,10 @@ export function SalesTablesView({
   );
 
   const hasActiveFilters =
-    periodPreset !== 'all' || searchQuery.trim() !== '' || paymentFilter !== 'ALL';
+    periodPreset !== 'today' || searchQuery.trim() !== '' || paymentFilter !== 'ALL';
 
   function resetFilters() {
-    setPeriodPreset('all');
+    setPeriodPreset('today');
     setSearchQuery('');
     setPaymentFilter('ALL');
     setActiveSection('all');

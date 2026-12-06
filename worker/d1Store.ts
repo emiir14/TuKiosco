@@ -38,6 +38,12 @@ import {
   phonesMatch,
   resolveWhatsappSender,
 } from '../src/lib/whatsappRouting';
+import {
+  checkRateLimitRow,
+  computeNextFailureState,
+  type RateLimitRule,
+  type StoredRateLimitRow,
+} from './authSecurity';
 import { hashPassword, randomHex } from './crypto';
 import {
   buildDemoSeedData,
@@ -211,6 +217,13 @@ const SCHEMA_STATEMENTS = [
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS login_rate_limits (
+    rate_key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failure_at TEXT NOT NULL,
+    locked_until TEXT,
+    updated_at TEXT NOT NULL
+  )`,
 ];
 
 // Bump tenants.data_version on every dashboard-visible mutation so the
@@ -284,6 +297,19 @@ async function ensureDbReady(db: D1Database): Promise<void> {
       )
       .run();
   }
+
+  // Existing databases created before brute-force login tracking need login_rate_limits.
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS login_rate_limits (
+        rate_key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL DEFAULT 0,
+        first_failure_at TEXT NOT NULL,
+        locked_until TEXT,
+        updated_at TEXT NOT NULL
+      )`
+    )
+    .run();
 
   bootstrappedDbs.add(db);
 }
@@ -2297,4 +2323,89 @@ export async function getSyncSnapshot(
     sales: ((salesRes.results || []) as Array<Record<string, unknown>>).map(mapSaleRow),
     notifications: ((notifsRes.results || []) as Array<Record<string, unknown>>).map(mapNotificationRow),
   };
+}
+
+export async function checkLoginRateLimit(
+  db: D1Database,
+  rules: RateLimitRule[],
+  nowMs: number = Date.now()
+): Promise<{ blocked: boolean; retryAfterSeconds: number }> {
+  if (rules.length === 0) {
+    return { blocked: false, retryAfterSeconds: 0 };
+  }
+  await ensureDbReady(db);
+  let maxRetryAfter = 0;
+  for (const rule of rules) {
+    const row = await db
+      .prepare(
+        'SELECT rate_key, failures, first_failure_at, locked_until FROM login_rate_limits WHERE rate_key = ?'
+      )
+      .bind(rule.key)
+      .first<StoredRateLimitRow>();
+    const status = checkRateLimitRow(row, nowMs);
+    if (status.blocked && status.retryAfterSeconds > maxRetryAfter) {
+      maxRetryAfter = status.retryAfterSeconds;
+    }
+  }
+  return {
+    blocked: maxRetryAfter > 0,
+    retryAfterSeconds: maxRetryAfter,
+  };
+}
+
+export async function recordFailedLoginAttempt(
+  db: D1Database,
+  rules: RateLimitRule[],
+  nowMs: number = Date.now()
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  if (rules.length === 0) {
+    return { locked: false, retryAfterSeconds: 0 };
+  }
+  await ensureDbReady(db);
+  const updatedAt = new Date(nowMs).toISOString();
+  let maxRetryAfter = 0;
+
+  for (const rule of rules) {
+    const row = await db
+      .prepare(
+        'SELECT rate_key, failures, first_failure_at, locked_until FROM login_rate_limits WHERE rate_key = ?'
+      )
+      .bind(rule.key)
+      .first<StoredRateLimitRow>();
+    const next = computeNextFailureState(row, rule.maxFailures, nowMs);
+    await db
+      .prepare(
+        `INSERT INTO login_rate_limits (rate_key, failures, first_failure_at, locked_until, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(rate_key) DO UPDATE SET
+           failures = excluded.failures,
+           first_failure_at = excluded.first_failure_at,
+           locked_until = excluded.locked_until,
+           updated_at = excluded.updated_at`
+      )
+      .bind(rule.key, next.failures, next.firstFailureAt, next.lockedUntil, updatedAt)
+      .run();
+
+    if (next.isLocked && next.retryAfterSeconds > maxRetryAfter) {
+      maxRetryAfter = next.retryAfterSeconds;
+    }
+  }
+
+  return {
+    locked: maxRetryAfter > 0,
+    retryAfterSeconds: maxRetryAfter,
+  };
+}
+
+export async function clearLoginRateLimit(
+  db: D1Database,
+  rules: RateLimitRule[]
+): Promise<void> {
+  if (rules.length === 0) return;
+  await ensureDbReady(db);
+  await db.batch(
+    rules.map((rule) =>
+      db.prepare('DELETE FROM login_rate_limits WHERE rate_key = ?').bind(rule.key)
+    )
+  );
 }

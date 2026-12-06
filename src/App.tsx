@@ -44,6 +44,10 @@ export default function App() {
   const [activeTheme, setActiveTheme] = useState<ThemeId>(() => getStoredTheme());
   const [darkMode, setDarkMode] = useState<boolean>(() => getStoredDarkMode());
   const [pathname, setPathname] = useState(() => window.location.pathname || '/');
+  const [restoringSession, setRestoringSession] = useState<boolean>(() => {
+    const initialPath = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+    return initialPath === '/panel';
+  });
   const [authModal, setAuthModal] = useState<{
     open: boolean;
     mode: 'register' | 'login';
@@ -119,7 +123,7 @@ export default function App() {
           : 'Política de Privacidad — TuKiosco';
       const seoDescription =
         normalizedPath === '/terminos'
-          ? 'Condiciones de uso de TuKiosco: carga por WhatsApp, candado de 1 hora para cajeros, exportación a Excel y pausa del servicio.'
+          ? 'Condiciones de uso de TuKiosco: carga por WhatsApp, candado de 1 hora para cajeros, exportación a Excel y vencimiento del servicio.'
           : 'Cómo protegemos los audios, ventas y datos de cada kiosco y despensa en TuKiosco bajo la Ley N.º 25.326.';
 
       document.title = seoTitle;
@@ -164,12 +168,55 @@ export default function App() {
     }
   }
 
+  async function restoreSessionFromCookie(openLoginOnFail = true) {
+    setRestoringSession(true);
+    try {
+      const res = await fetch('/api/auth/me', {
+        method: 'GET',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const data = (await res.json()) as AuthSession;
+        if (data?.token && data?.profile && data?.tenant) {
+          setSession(data);
+          return;
+        }
+      }
+      setSession(null);
+      window.history.replaceState({}, '', '/');
+      setPathname('/');
+      if (openLoginOnFail) {
+        setAuthModal({ open: true, mode: 'login' });
+      }
+    } catch {
+      setSession(null);
+    } finally {
+      setRestoringSession(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } catch {
+      // ignore network error and clear local state anyway
+    }
+    setSession(null);
+    navigateTo('/');
+  }
+
   useEffect(() => {
     const handlePopState = () => {
       const next = window.location.pathname || '/';
+      const cleanNext = next === '/' ? '/' : next.replace(/\/+$/, '');
       setPathname(next);
       if (next === '/' && session) {
         setSession(null);
+      } else if (cleanNext === '/panel' && !session) {
+        void restoreSessionFromCookie(true);
       }
     };
 
@@ -180,13 +227,17 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const currentPath = window.location.pathname || '/';
+    const cleanPath = currentPath === '/' ? '/' : currentPath.replace(/\/+$/, '');
     const refParam = params.get('ref')?.trim();
     if (
       currentPath === '/demo' ||
       params.get('autostart') === '1' ||
       params.get('demo') === '1'
     ) {
-      handleStartDemo();
+      setRestoringSession(false);
+      void handleStartDemo();
+    } else if (cleanPath === '/panel') {
+      void restoreSessionFromCookie(true);
     } else if (refParam) {
       setAuthModal({ open: true, mode: 'register', referralCode: refParam.toUpperCase() });
     }
@@ -201,6 +252,10 @@ export default function App() {
             onToggleTheme={handleToggleDarkMode}
           />
         </Suspense>
+      ) : restoringSession && !session && normalizedPath === '/panel' ? (
+        <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+          Recuperando sesión...
+        </div>
       ) : session ? (
         <Suspense
           fallback={
@@ -216,10 +271,7 @@ export default function App() {
             onToggleTheme={handleToggleDarkMode}
             onSelectTheme={handleSelectTheme}
             onSessionChange={setSession}
-            onLogout={() => {
-              setSession(null);
-              navigateTo('/');
-            }}
+            onLogout={() => void handleLogout()}
             onOpenLegal={(tab) => setLegalModal({ open: true, tab })}
           />
         </Suspense>

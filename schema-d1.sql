@@ -184,6 +184,15 @@ CREATE TABLE IF NOT EXISTS provider_credentials (
   updated_at TEXT NOT NULL
 );
 
+-- Brute-force protection counters for user and usage logins.
+CREATE TABLE IF NOT EXISTS login_rate_limits (
+  rate_key TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  first_failure_at TEXT NOT NULL,
+  locked_until TEXT,
+  updated_at TEXT NOT NULL
+);
+
 -- Cheap change detection for the foreground dashboard sync.
 -- Single-line bodies: D1's remote SQL parser is sensitive to newlines inside
 -- trigger definitions.

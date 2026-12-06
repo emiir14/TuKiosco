@@ -21,8 +21,8 @@ export const TERMS_SECTIONS: LegalSection[] = [
     body: 'La sección de Facturación ARCA es una vista previa de una función actualmente en desarrollo. Hasta tanto se habilite la conexión directa oficial, TuKiosco no emite comprobantes fiscales válidos ni CAE, siendo responsabilidad del titular cumplir con su facturación habitual.',
   },
   {
-    title: '5. Propiedad de los datos, pausa del servicio y exportación a Excel',
-    body: 'Toda la información cargada pertenece al comercio titular. Si decidís pausar tu suscripción o dejar de abonar el servicio, tus registros históricos permanecen disponibles para descargar de forma completa en una planilla Excel y podés reactivar la operación cuando lo desees.',
+    title: '5. Propiedad de los datos, vencimiento del servicio y exportación a Excel',
+    body: 'Toda la información cargada pertenece al comercio titular. Si decidís no renovar o finaliza tu período abonado, la cuenta pasa a modo solo lectura y tus registros históricos permanecen disponibles para descargar de forma completa en una planilla Excel.',
   },
   {
     title: '6. Limitación de responsabilidad',
@@ -48,11 +48,11 @@ export const PRIVACY_SECTIONS: LegalSection[] = [
     body: 'Cada kiosco opera en su propio entorno privado y aislado. Ningún usuario ni empleado de otro comercio puede consultar, editar ni descargar tus ventas o listados de clientes.',
   },
   {
-    title: '4. Conservación y descarga en Excel tras baja o pausa',
-    body: 'Incluso cuando un comercio pausa su suscripción, conservamos sus planillas de forma segura en modo solo lectura para que pueda descargar el respaldo completo en Excel cuando lo necesite o solicitar la eliminación definitiva a soporte.',
+    title: '4. Conservación y descarga en Excel tras baja o vencimiento',
+    body: 'Cuando un comercio deja de abonar o vence su período activo, conservamos sus planillas en modo solo lectura para que pueda descargar el respaldo completo en Excel cuando lo necesite o solicitar la eliminación definitiva a soporte.',
   },
   {
-    title: '5. Preferencias de voz, retención y datos de clientes',
-    body: 'Desde Configuración → Voz y glosario podés elegir el medio de pago por defecto para cuando no lo dictás, ajustar la retención de los registros de uso de voz y exportar o eliminar los datos de un cliente fiado. La retención configurada aplica a los logs de uso, no a archivos de audio crudos, que no conservamos en el servidor.',
+    title: '5. Preferencias de voz, registros y datos de clientes',
+    body: 'Desde Configuración → Voz y glosario podés elegir el medio de pago por defecto para cuando no lo dictás y personalizar tu glosario del mostrador. Los archivos de audio crudos no se conservan en el servidor tras transcribirse, y podés exportar o eliminar los datos de un cliente fiado en cualquier momento desde Ventas y Excel.',
   },
 ];

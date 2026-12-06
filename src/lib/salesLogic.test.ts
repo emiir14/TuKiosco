@@ -1202,3 +1202,101 @@ test('payment method is taken from the config only when the transcript does not 
   assert.equal(draft.paymentMethod, 'Tarjeta');
   assert.equal(draft.paymentMethodInferred, true);
 });
+
+test('authSecurity builds and parses HttpOnly session cookies for HTTP and HTTPS', async () => {
+  const {
+    SESSION_COOKIE_NAME,
+    buildClearSessionCookieHeader,
+    buildSessionCookieHeader,
+    parseCookieValue,
+  } = await import('../../worker/authSecurity');
+
+  const httpsCookie = buildSessionCookieHeader('abc.def+123', true);
+  assert.match(httpsCookie, /^tukiosco_session=abc\.def%2B123;/);
+  assert.match(httpsCookie, /HttpOnly/);
+  assert.match(httpsCookie, /Secure; SameSite=None; Partitioned/);
+
+  const httpCookie = buildSessionCookieHeader('tok.123', false);
+  assert.match(httpCookie, /HttpOnly/);
+  assert.match(httpCookie, /SameSite=Lax/);
+  assert.ok(!httpCookie.includes('Secure'));
+
+  const cleared = buildClearSessionCookieHeader(true);
+  assert.match(cleared, /Max-Age=0/);
+
+  const parsed = parseCookieValue(
+    `foo=bar; ${SESSION_COOKIE_NAME}=abc.def%2B123; baz=1`,
+    SESSION_COOKIE_NAME
+  );
+  assert.equal(parsed, 'abc.def+123');
+  assert.equal(parseCookieValue('foo=bar', SESSION_COOKIE_NAME), '');
+});
+
+test('authSecurity rate-limit transitions lock on 5th failed attempt and recover after lockout expiry', async () => {
+  const {
+    LOGIN_LOCKOUT_MS,
+    buildAuthLoginRateRules,
+    buildUsageLoginRateRules,
+    checkRateLimitRow,
+    computeNextFailureState,
+    formatLockoutMessage,
+  } = await import('../../worker/authSecurity');
+
+  const t0 = Date.UTC(2026, 11, 5, 12, 0, 0);
+  let row: {
+    rate_key: string;
+    failures: number;
+    first_failure_at: string;
+    locked_until: string | null;
+  } | null = null;
+
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const next = computeNextFailureState(row, 5, t0 + attempt * 1000);
+    assert.equal(next.failures, attempt);
+    assert.equal(next.isLocked, false);
+    row = {
+      rate_key: 'auth:acct:test@example.com',
+      failures: next.failures,
+      first_failure_at: next.firstFailureAt,
+      locked_until: next.lockedUntil,
+    };
+  }
+
+  const fifth = computeNextFailureState(row, 5, t0 + 5000);
+  assert.equal(fifth.failures, 5);
+  assert.equal(fifth.isLocked, true);
+  assert.ok(fifth.lockedUntil);
+  row = {
+    rate_key: 'auth:acct:test@example.com',
+    failures: fifth.failures,
+    first_failure_at: fifth.firstFailureAt,
+    locked_until: fifth.lockedUntil,
+  };
+
+  const blockedDuringLock = checkRateLimitRow(row, t0 + 60_000);
+  assert.equal(blockedDuringLock.blocked, true);
+  assert.ok(blockedDuringLock.retryAfterSeconds > 600);
+  assert.match(formatLockoutMessage(blockedDuringLock.retryAfterSeconds), /Demasiados intentos fallidos/);
+
+  const afterExpiry = checkRateLimitRow(row, t0 + 5000 + LOGIN_LOCKOUT_MS + 1000);
+  assert.equal(afterExpiry.blocked, false);
+
+  const freshAttempt = computeNextFailureState(
+    row,
+    5,
+    t0 + 5000 + LOGIN_LOCKOUT_MS + 1000
+  );
+  assert.equal(freshAttempt.failures, 1);
+  assert.equal(freshAttempt.isLocked, false);
+
+  const authRules = buildAuthLoginRateRules('  Dueño@Test.COM ', '198.51.100.4');
+  assert.equal(authRules[0].key, 'auth:acct:dueño@test.com');
+  assert.equal(authRules[0].maxFailures, 5);
+  assert.equal(authRules[1].key, 'auth:ip:198.51.100.4');
+  assert.equal(authRules[1].maxFailures, 15);
+
+  const usageRules = buildUsageLoginRateRules('198.51.100.4');
+  assert.equal(usageRules[0].key, 'usage:ip:198.51.100.4');
+  assert.equal(usageRules[0].maxFailures, 5);
+  assert.equal(usageRules[1].key, 'usage:global');
+});

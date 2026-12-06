@@ -14,7 +14,19 @@ import {
   verifyPasswordWithEnv,
 } from './passwordHasher';
 import {
+  buildAuthLoginRateRules,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  buildUsageLoginRateRules,
+  formatLockoutMessage,
+  getClientIp,
+  parseCookieValue,
+  SESSION_COOKIE_NAME,
+} from './authSecurity';
+import {
   activateTenantWhatsappAndReward,
+  checkLoginRateLimit,
+  clearLoginRateLimit,
   createNotification,
   createSubProfile,
   createSupportTicket,
@@ -42,6 +54,7 @@ import {
   listSalesForTenant,
   markAllNotificationsRead,
   markNotificationRead,
+  recordFailedLoginAttempt,
   recordVoiceTelemetry,
   renameOrMergeFiadoCustomer,
   resolveWhatsappSenderForWebhook,
@@ -104,6 +117,7 @@ import type {
 
 type AppVariables = {
   auth: TokenPayload;
+  authToken: string;
   authProfile: StoredProfile;
   authTenant: StoredTenant;
 };
@@ -187,10 +201,35 @@ async function readJsonBody(c: AppContext): Promise<Record<string, unknown>> {
   }
 }
 
+function isHttpsRequest(c: AppContext): boolean {
+  const forwardedProto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  if (forwardedProto) return forwardedProto === 'https';
+  try {
+    return new URL(c.req.url).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function setSessionCookie(c: AppContext, token: string): void {
+  c.header('Set-Cookie', buildSessionCookieHeader(token, isHttpsRequest(c)));
+}
+
+function clearSessionCookie(c: AppContext): void {
+  c.header('Set-Cookie', buildClearSessionCookieHeader(isHttpsRequest(c)));
+}
+
+function getRequestClientIp(c: AppContext): string {
+  return getClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'));
+}
+
 async function requireAuth(c: AppContext, next: Next): Promise<Response | void> {
   const header = c.req.header('authorization');
-  const rawToken =
+  const bearerToken =
     header && header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const rawToken =
+    bearerToken ||
+    parseCookieValue(c.req.header('cookie'), SESSION_COOKIE_NAME);
 
   if (!rawToken) {
     return c.json({ error: 'Sesión no iniciada' }, 401);
@@ -207,6 +246,7 @@ async function requireAuth(c: AppContext, next: Next): Promise<Response | void> 
   }
 
   c.set('auth', decoded);
+  c.set('authToken', rawToken);
   c.set('authProfile', ctx.profile);
   c.set('authTenant', ctx.tenant);
   await next();
@@ -433,6 +473,19 @@ app.post('/api/usage/login', enforceSameOrigin, async (c) => {
     return c.json({ error: 'Panel de consumos no configurado.' }, 503);
   }
 
+  const rules = buildUsageLoginRateRules(getRequestClientIp(c));
+  const limitStatus = await checkLoginRateLimit(c.env.DB, rules);
+  if (limitStatus.blocked) {
+    c.header('Retry-After', String(limitStatus.retryAfterSeconds));
+    return c.json(
+      {
+        error: formatLockoutMessage(limitStatus.retryAfterSeconds),
+        retryAfterSeconds: limitStatus.retryAfterSeconds,
+      },
+      429
+    );
+  }
+
   const body = await readJsonBody(c);
   const username = clampText(body.username, 120);
   const password = typeof body.password === 'string' ? body.password : '';
@@ -440,11 +493,25 @@ app.post('/api/usage/login', enforceSameOrigin, async (c) => {
   const expectedPassword = c.env.USAGE_ADMIN_PASSWORD?.trim() || '';
 
   const ok =
+    password.length <= 128 &&
     constantTimeStringEqual(username, expectedUser) &&
     constantTimeStringEqual(password, expectedPassword);
   if (!ok) {
+    const attempt = await recordFailedLoginAttempt(c.env.DB, rules);
+    if (attempt.locked) {
+      c.header('Retry-After', String(attempt.retryAfterSeconds));
+      return c.json(
+        {
+          error: formatLockoutMessage(attempt.retryAfterSeconds),
+          retryAfterSeconds: attempt.retryAfterSeconds,
+        },
+        429
+      );
+    }
     return c.json({ error: 'Usuario o contraseña incorrectos.' }, 401);
   }
+
+  await clearLoginRateLimit(c.env.DB, rules);
 
   const token = await signSessionToken(
     {
@@ -774,6 +841,8 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
       c.env.SESSION_SECRET
     );
 
+    c.header('Cache-Control', 'no-store');
+    setSessionCookie(c, token);
     return c.json({ token, profile, tenant }, 201);
   } catch (err) {
     if (err instanceof Error && err.message === 'EMAIL_EXISTS') {
@@ -784,21 +853,47 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
 });
 
 app.post('/api/auth/login', enforceSameOrigin, async (c) => {
+  c.header('Cache-Control', 'no-store');
   const body = await readJsonBody(c);
   const email = clampText(body.email, 160);
   const password = typeof body.password === 'string' ? body.password : '';
+
+  const rules = buildAuthLoginRateRules(email, getRequestClientIp(c));
+  const limitStatus = await checkLoginRateLimit(c.env.DB, rules);
+  if (limitStatus.blocked) {
+    c.header('Retry-After', String(limitStatus.retryAfterSeconds));
+    return c.json(
+      {
+        error: formatLockoutMessage(limitStatus.retryAfterSeconds),
+        retryAfterSeconds: limitStatus.retryAfterSeconds,
+      },
+      429
+    );
+  }
+
   if (!email || !password) {
     return c.json({ error: 'Ingresá email y contraseña.' }, 400);
   }
-  if (password.length > 128) {
-    return c.json({ error: 'Email o contraseña incorrectos.' }, 401);
-  }
 
-  const stored = await findProfileByEmail(c.env.DB, email);
-  if (
-    !stored ||
-    !(await verifyPasswordWithEnv(c.env, password, stored.passwordHash))
-  ) {
+  const stored =
+    password.length <= 128 ? await findProfileByEmail(c.env.DB, email) : null;
+  const passwordMatches =
+    Boolean(stored) &&
+    password.length <= 128 &&
+    (await verifyPasswordWithEnv(c.env, password, stored!.passwordHash));
+
+  if (!stored || !passwordMatches) {
+    const attempt = await recordFailedLoginAttempt(c.env.DB, rules);
+    if (attempt.locked) {
+      c.header('Retry-After', String(attempt.retryAfterSeconds));
+      return c.json(
+        {
+          error: formatLockoutMessage(attempt.retryAfterSeconds),
+          retryAfterSeconds: attempt.retryAfterSeconds,
+        },
+        429
+      );
+    }
     return c.json({ error: 'Email o contraseña incorrectos.' }, 401);
   }
 
@@ -814,6 +909,8 @@ app.post('/api/auth/login', enforceSameOrigin, async (c) => {
     return c.json({ error: 'Kiosco no encontrado.' }, 404);
   }
 
+  await clearLoginRateLimit(c.env.DB, rules);
+
   const token = await signSessionToken(
     {
       profileId: stored.id,
@@ -823,6 +920,7 @@ app.post('/api/auth/login', enforceSameOrigin, async (c) => {
     c.env.SESSION_SECRET
   );
 
+  setSessionCookie(c, token);
   return c.json({
     token,
     profile: sanitizeProfile(stored),
@@ -830,7 +928,14 @@ app.post('/api/auth/login', enforceSameOrigin, async (c) => {
   });
 });
 
+app.post('/api/auth/logout', enforceSameOrigin, (c) => {
+  c.header('Cache-Control', 'no-store');
+  clearSessionCookie(c);
+  return c.json({ ok: true });
+});
+
 app.post('/api/auth/demo', enforceSameOrigin, async (c) => {
+  c.header('Cache-Control', 'no-store');
   await ensureDemoDatesFresh(c.env.DB);
   const body = await readJsonBody(c);
   const requestedRole: UserRole =
@@ -860,7 +965,24 @@ app.post('/api/auth/demo', enforceSameOrigin, async (c) => {
 });
 
 app.get('/api/auth/me', requireAuth, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  const auth = c.get('auth');
+  let token = c.get('authToken');
+  if (auth.exp - Date.now() < 3 * 24 * 60 * 60 * 1000) {
+    token = await signSessionToken(
+      {
+        profileId: auth.profileId,
+        tenantId: auth.tenantId,
+        role: auth.role,
+      },
+      c.env.SESSION_SECRET
+    );
+    if (!c.req.header('authorization')?.startsWith('Bearer ')) {
+      setSessionCookie(c, token);
+    }
+  }
   return c.json({
+    token,
     profile: sanitizeProfile(c.get('authProfile')),
     tenant: c.get('authTenant'),
   });
@@ -895,13 +1017,21 @@ app.post('/api/tenants/subscription', requireAuth, enforceSameOrigin, async (c) 
   const auth = c.get('auth');
   if (auth.role !== 'owner') {
     return c.json(
-      { error: 'Solo el dueño del comercio puede pausar o renovar la suscripción.' },
+      { error: 'Solo el dueño del comercio puede renovar la suscripción.' },
       403
     );
   }
   const body = await readJsonBody(c);
-  const nextStatus: SubscriptionStatus =
-    body.status === 'paused' ? 'paused' : 'active';
+  if (body.status === 'paused') {
+    return c.json(
+      {
+        error:
+          'El servicio no se puede pausar manualmente. Cuando finaliza el período abonado, pasa automáticamente a modo solo lectura.',
+      },
+      403
+    );
+  }
+  const nextStatus: SubscriptionStatus = 'active';
   const updated = await updateTenantSubscription(c.env.DB, auth.tenantId, nextStatus);
   if (!updated) {
     return c.json({ error: 'Comercio no encontrado.' }, 404);

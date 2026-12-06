@@ -49,12 +49,13 @@ export function AuthModal({
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: identifier, password: pass }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setError(data.error || 'Usuario o contraseña incorrectos.');
+        setError(data?.error || 'Usuario o contraseña incorrectos.');
         return;
       }
       onSuccess(data as AuthSession);
@@ -83,6 +84,7 @@ export function AuthModal({
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           kioscoName,
@@ -93,9 +95,9 @@ export function AuthModal({
           password,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setError(data.error || 'No se pudo completar el registro.');
+        setError(data?.error || 'No se pudo completar el registro.');
         return;
       }
       onSuccess(data as AuthSession);
