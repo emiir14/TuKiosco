@@ -48,6 +48,7 @@ import {
 } from 'lucide-react';
 import {
   SALE_SOURCE_LABELS,
+  SETTLE_PAYMENT_METHODS,
   computeFiadoAccounts,
   computeFrequentQuickItems,
   computePeriodMetrics,
@@ -57,6 +58,7 @@ import {
   isActualSaleItem,
   toLocalDateInputValue,
   type FrequentQuickItem,
+  type SettlePaymentMethod,
   type TimeRangePreset,
 } from '../lib/analytics';
 import { countUnreadNotifications } from '../lib/notifications';
@@ -195,6 +197,8 @@ export function DashboardApp({
   const [profiles, setProfiles] = useState<TenantProfile[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [syncActive, setSyncActive] = useState(false);
+  const [salesHistoryLoading, setSalesHistoryLoading] = useState(false);
+  const [salesHistoryComplete, setSalesHistoryComplete] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sessionRef = useRef(session);
   sessionRef.current = session;
@@ -474,6 +478,7 @@ export function DashboardApp({
 
     const runSync = async () => {
       if (cancelled || inFlight) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
@@ -495,6 +500,8 @@ export function DashboardApp({
           tenant?: TenantInfo;
           sales?: SaleItem[];
           notifications?: AppNotification[];
+          windowStart?: string;
+          truncated?: boolean;
         };
         if (cancelled) return;
         setSyncActive(true);
@@ -503,7 +510,23 @@ export function DashboardApp({
         }
         if (data.unchanged) return;
         if (Array.isArray(data.sales)) {
-          setSales(data.sales);
+          const incoming = data.sales;
+          const windowStartMs = data.windowStart ? Date.parse(data.windowStart) : NaN;
+          setSales((prev) => {
+            // Sync only refreshes the recent window. Keep older rows already
+            // loaded (e.g. full history / older open fiado) so they are not
+            // dropped on every 45 s refresh. Deletions inside the window are
+            // handled because the whole window is replaced by `incoming`.
+            if (!Number.isFinite(windowStartMs) || prev.length === 0) {
+              return incoming;
+            }
+            const incomingIds = new Set(incoming.map((s) => s.id));
+            const keptOlder = prev.filter(
+              (s) =>
+                Date.parse(s.createdAt) < windowStartMs && !incomingIds.has(s.id)
+            );
+            return keptOlder.length > 0 ? [...incoming, ...keptOlder] : incoming;
+          });
         }
         if (Array.isArray(data.notifications)) {
           setNotifications(data.notifications);
@@ -529,9 +552,12 @@ export function DashboardApp({
       }
     };
 
+    // 45 s keeps WhatsApp/web updates fresh while cutting Workers requests and
+    // D1 reads ~4.5x versus the old 10 s poll. Own saves already update state
+    // locally, and focus/visibility changes trigger an immediate sync.
     const intervalId = window.setInterval(() => {
       void runSync();
-    }, 10_000);
+    }, 45_000);
 
     const handleResume = () => {
       if (document.visibilityState === 'visible') {
@@ -1630,9 +1656,29 @@ export function DashboardApp({
     }
   }
 
+  async function handleLoadFullSalesHistory() {
+    if (salesHistoryLoading) return;
+    setSalesHistoryLoading(true);
+    try {
+      // Explicit user action: one full read, never part of the 45 s poll.
+      const res = await fetch('/api/sales?all=1', {
+        headers: { Authorization: `Bearer ${session.token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.items)) {
+          setSales(data.items);
+          setSalesHistoryComplete(true);
+        }
+      }
+    } finally {
+      setSalesHistoryLoading(false);
+    }
+  }
+
   async function handleSettleFiado(
     itemsToSettle: SaleItem[],
-    paidMethod: 'Efectivo' | 'Mercado Pago' | 'Transferencia'
+    paidMethod: SettlePaymentMethod
   ) {
     if (isPaused || itemsToSettle.length === 0) return;
     const primaryId = itemsToSettle[0].id;
@@ -2592,7 +2638,7 @@ export function DashboardApp({
                               Marcar cobrado en:
                             </span>
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {(['Efectivo', 'Mercado Pago', 'Transferencia'] as const).map(
+                              {SETTLE_PAYMENT_METHODS.map(
                                 (method) => (
                                   <button
                                     key={method}
@@ -2640,6 +2686,9 @@ export function DashboardApp({
                 onDeleteSale={handleDeleteSale}
                 onSettleFiado={handleSettleFiado}
                 onReturnEnvase={handleReturnEnvase}
+                historyComplete={salesHistoryComplete}
+                historyLoading={salesHistoryLoading}
+                onLoadHistory={handleLoadFullSalesHistory}
                 onManageFiadoCustomer={(customerName, customerKey) => {
                   setManagingCustomer({ customerName, customerKey });
                   setRenameCustomerInput(customerName);

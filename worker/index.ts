@@ -51,6 +51,8 @@ import {
   getVoiceUsageSummary,
   insertSalesItems,
   listNotificationsForTenant,
+  listSalesForSync,
+  listSalesPage,
   listSalesForTenant,
   markAllNotificationsRead,
   markNotificationRead,
@@ -992,7 +994,10 @@ app.get('/api/auth/me', requireAuth, async (c) => {
 app.get('/api/sync', requireAuth, async (c) => {
   const auth = c.get('auth');
   const clientVersion = c.req.query('v')?.trim() || undefined;
-  const snapshot = await getSyncSnapshot(c.env.DB, auth.tenantId, clientVersion);
+  const daysParam = Number(c.req.query('days'));
+  const snapshot = await getSyncSnapshot(c.env.DB, auth.tenantId, clientVersion, {
+    windowDays: Number.isFinite(daysParam) && daysParam > 0 ? daysParam : undefined,
+  });
   if (!snapshot.unchanged && !snapshot.tenant) {
     return c.json({ error: 'Comercio no encontrado.' }, 404);
   }
@@ -1202,8 +1207,39 @@ app.post('/api/notifications/read-all', requireAuth, enforceSameOrigin, async (c
 
 // --- SALES CRUD & VOICE/TEXT INGESTION ---
 app.get('/api/sales', requireAuth, async (c) => {
-  const items = await listSalesForTenant(c.env.DB, c.get('auth').tenantId);
-  return c.json({ items });
+  const tenantId = c.get('auth').tenantId;
+  const all = c.req.query('all') === '1';
+  const from = c.req.query('from')?.trim() || undefined;
+  const to = c.req.query('to')?.trim() || undefined;
+
+  // Explicit full export/browse: never used by the polling loop.
+  if (all) {
+    const items = await listSalesForTenant(c.env.DB, tenantId);
+    return c.json({ items, hasMore: false, nextOffset: null });
+  }
+
+  // Explicit date range or paging: used by exports and "load history".
+  if (from || to) {
+    const page = await listSalesPage(c.env.DB, tenantId, {
+      from,
+      to,
+      limit: Number(c.req.query('limit')),
+      offset: Number(c.req.query('offset')),
+    });
+    return c.json(page);
+  }
+
+  // Default: recent window + still-open fiado/envases, matching /api/sync.
+  const daysParam = Number(c.req.query('days'));
+  const snapshot = await listSalesForSync(c.env.DB, tenantId, {
+    windowDays: Number.isFinite(daysParam) && daysParam > 0 ? daysParam : undefined,
+  });
+  return c.json({
+    items: snapshot.sales,
+    windowStart: snapshot.windowStart,
+    hasMore: snapshot.truncated,
+    nextOffset: null,
+  });
 });
 
 // --- VOICE TRANSCRIPTION PROXY (GROQ ONLY, NO LOCAL FALLBACK, NO UNCONFIRMED SAVE) ---
@@ -1565,28 +1601,6 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
   } catch {
     return c.json({ error: 'No se pudo guardar la operación confirmada.' }, 500);
   }
-});
-
-app.post('/api/sales/text', requireAuth, (c) => {
-  return c.json(
-    {
-      error:
-        'El guardado directo sin confirmación fue deshabilitado. Usá /api/sales/parse-text y confirmá la tarjeta antes de guardar.',
-      code: 'CONFIRMATION_REQUIRED',
-    },
-    410
-  );
-});
-
-app.post('/api/sales/audio', requireAuth, (c) => {
-  return c.json(
-    {
-      error:
-        'El guardado automático sin confirmación fue deshabilitado. Usá /api/transcribe y confirmá la tarjeta antes de guardar.',
-      code: 'CONFIRMATION_REQUIRED',
-    },
-    410
-  );
 });
 
 app.delete('/api/sales/:id/undo', requireAuth, enforceSameOrigin, async (c) => {

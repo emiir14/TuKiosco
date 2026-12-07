@@ -746,18 +746,6 @@ export async function getActiveAuthContext(
   };
 }
 
-export async function getProfileById(
-  db: D1Database,
-  profileId: string
-): Promise<StoredProfile | undefined> {
-  await ensureDbReady(db);
-  const row = await db
-    .prepare('SELECT * FROM profiles WHERE id = ?')
-    .bind(profileId)
-    .first<Record<string, unknown>>();
-  return row ? mapProfileRow(row) : undefined;
-}
-
 export async function getProfilesForTenant(
   db: D1Database,
   tenantId: string
@@ -2272,20 +2260,131 @@ export async function getTopProductNamesForTenant(
   return (res.results || []).map((r) => String(r.product_name).trim()).filter(Boolean);
 }
 
+// Foreground sync only needs recent history plus anything still open. Sending
+// the whole sales_items table on every change would grow without bound and
+// burn D1 rows-read on the Free plan, so the window below is the default.
+export const DEFAULT_SALES_WINDOW_DAYS = 120;
+export const DEFAULT_SALES_WINDOW_LIMIT = 2000;
+const MAX_SALES_WINDOW_DAYS = 3650;
+const MAX_SALES_WINDOW_LIMIT = 5000;
+
+function clampWindowDays(value?: number): number {
+  if (!value || !Number.isFinite(value)) return DEFAULT_SALES_WINDOW_DAYS;
+  return Math.min(Math.max(Math.floor(value), 1), MAX_SALES_WINDOW_DAYS);
+}
+
+function clampSalesLimit(value?: number): number {
+  if (!value || !Number.isFinite(value)) return DEFAULT_SALES_WINDOW_LIMIT;
+  return Math.min(Math.max(Math.floor(value), 1), MAX_SALES_WINDOW_LIMIT);
+}
+
+/**
+ * Recent sales window + all still-open records (unsettled fiado / pending
+ * envases), so fiado and envase balances never lose old pending items while
+ * the bulk of the table stays out of the hot path.
+ */
+export async function listSalesForSync(
+  db: D1Database,
+  tenantId: string,
+  opts: { windowDays?: number; limit?: number } = {}
+): Promise<{ sales: SaleItem[]; windowStart: string; truncated: boolean }> {
+  await ensureDbReady(db);
+  const windowDays = clampWindowDays(opts.windowDays);
+  const limit = clampSalesLimit(opts.limit);
+  const windowStart = new Date(Date.now() - windowDays * 86_400_000).toISOString();
+
+  const [recentRes, openRes] = await db.batch([
+    db
+      .prepare(
+        `SELECT * FROM sales_items
+         WHERE tenant_id = ? AND created_at >= ?
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .bind(tenantId, windowStart, limit),
+    db
+      .prepare(
+        `SELECT * FROM sales_items
+         WHERE tenant_id = ? AND created_at < ?
+           AND (
+             (payment_method = 'Fiado' AND fiado_paid = 0)
+             OR (entry_type = 'envase_cliente' AND envase_returned = 0)
+           )
+         ORDER BY created_at DESC`
+      )
+      .bind(tenantId, windowStart),
+  ]);
+
+  const recentRows = (recentRes.results || []) as Array<Record<string, unknown>>;
+  const openRows = (openRes.results || []) as Array<Record<string, unknown>>;
+  const sales = [...recentRows, ...openRows].map(mapSaleRow);
+  return {
+    sales,
+    windowStart,
+    truncated: recentRows.length >= limit,
+  };
+}
+
+/**
+ * Keyset-free paged history for explicit "load full history" actions and
+ * exports. Never called by the polling loop.
+ */
+export async function listSalesPage(
+  db: D1Database,
+  tenantId: string,
+  opts: { from?: string; to?: string; limit?: number; offset?: number } = {}
+): Promise<{ items: SaleItem[]; hasMore: boolean; nextOffset: number | null }> {
+  await ensureDbReady(db);
+  const limit = Math.min(Math.max(Math.floor(opts.limit ?? 500), 1), 1000);
+  const offset = Math.max(Math.floor(opts.offset ?? 0), 0);
+  const clauses = ['tenant_id = ?'];
+  const binds: Array<string | number> = [tenantId];
+  if (opts.from) {
+    clauses.push('created_at >= ?');
+    binds.push(opts.from);
+  }
+  if (opts.to) {
+    clauses.push('created_at <= ?');
+    binds.push(opts.to);
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT * FROM sales_items
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY created_at DESC
+       LIMIT ? OFFSET ?`
+    )
+    .bind(...binds, limit + 1, offset)
+    .all<Record<string, unknown>>();
+
+  const rows = (res.results || []) as Array<Record<string, unknown>>;
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  return {
+    items: pageRows.map(mapSaleRow),
+    hasMore,
+    nextOffset: hasMore ? offset + limit : null,
+  };
+}
+
 export async function getSyncSnapshot(
   db: D1Database,
   tenantId: string,
-  clientVersion?: string
+  clientVersion?: string,
+  opts: { windowDays?: number; limit?: number } = {}
 ): Promise<{
   unchanged: boolean;
   version: string;
   tenant?: StoredTenant;
   sales?: SaleItem[];
   notifications?: AppNotification[];
+  windowStart?: string;
+  truncated?: boolean;
 }> {
   await ensureDbReady(db);
 
-  // The foreground sync polls every 10 s. Reading the tenant row (1 row) is
+  // The foreground sync polls every 45 s. Reading the tenant row (1 row) is
   // enough to detect changes because sales/notification triggers bump
   // data_version. This avoids COUNT(*)/MAX() table scans on every poll, which
   // would otherwise burn the D1 Free 5M rows-read/day budget.
@@ -2311,17 +2410,22 @@ export async function getSyncSnapshot(
     return { unchanged: true, version };
   }
 
-  const [salesRes, notifsRes] = await db.batch([
-    db.prepare('SELECT * FROM sales_items WHERE tenant_id = ? ORDER BY created_at DESC').bind(tenantId),
-    db.prepare('SELECT * FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(tenantId),
+  const [windowed, notifsRes] = await Promise.all([
+    listSalesForSync(db, tenantId, opts),
+    db
+      .prepare('SELECT * FROM notifications WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100')
+      .bind(tenantId)
+      .all<Record<string, unknown>>(),
   ]);
 
   return {
     unchanged: false,
     version,
     tenant,
-    sales: ((salesRes.results || []) as Array<Record<string, unknown>>).map(mapSaleRow),
+    sales: windowed.sales,
     notifications: ((notifsRes.results || []) as Array<Record<string, unknown>>).map(mapNotificationRow),
+    windowStart: windowed.windowStart,
+    truncated: windowed.truncated,
   };
 }
 

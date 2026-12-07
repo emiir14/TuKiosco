@@ -14,11 +14,13 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
+  SETTLE_PAYMENT_METHODS,
   computeSalesLedgerPartitions,
   filterSalesByTimeRange,
   formatARS,
   getTimeRangeBounds,
   toLocalDateInputValue,
+  type SettlePaymentMethod,
   type TimeRangePreset,
 } from '../lib/analytics';
 import { canDeleteSaleItem, canEditSaleItem } from '../lib/permissions';
@@ -49,10 +51,14 @@ interface SalesTablesViewProps {
   onDeleteSale: (item: SaleItem) => void;
   onSettleFiado: (
     items: SaleItem[],
-    paidMethod: 'Efectivo' | 'Mercado Pago' | 'Transferencia'
+    paidMethod: SettlePaymentMethod
   ) => void;
   onReturnEnvase: (item: SaleItem) => void;
   onManageFiadoCustomer?: (customerName: string, customerKey: string) => void;
+  /** False while the list only contains the recent sync window. */
+  historyComplete?: boolean;
+  historyLoading?: boolean;
+  onLoadHistory?: () => void;
 }
 
 function formatDateTimeShort(iso: string): string {
@@ -88,6 +94,9 @@ export function SalesTablesView({
   onSettleFiado,
   onReturnEnvase,
   onManageFiadoCustomer,
+  historyComplete = true,
+  historyLoading = false,
+  onLoadHistory,
 }: SalesTablesViewProps) {
   const fmt = (amount: number) => formatARS(amount, currency);
   const [periodPreset, setPeriodPreset] = useState<SalesPeriodPreset>('today');
@@ -202,6 +211,23 @@ export function SalesTablesView({
             <span>{exportingExcel ? 'Generando...' : `Excel (${filteredItems.length})`}</span>
           </Button>
         </div>
+
+        {periodPreset === 'all' && !historyComplete && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+            <span className="text-xs text-amber-800 dark:text-amber-200">
+              Estás viendo los movimientos recientes (últimos meses). Para ver el
+              historial completo, cargalo una vez.
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => onLoadHistory?.()}
+              disabled={historyLoading}
+            >
+              <span>{historyLoading ? 'Cargando...' : 'Cargar historial'}</span>
+            </Button>
+          </div>
+        )}
 
         <CompactFilterBar
           ariaLabel="Filtrar planilla por fecha"
@@ -688,7 +714,7 @@ export function SalesTablesView({
                         {!item.fiadoPaid && item.entryType !== 'cobro_fiado' ? (
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-[0.6875rem] text-muted-foreground">Cobrar:</span>
-                            {(['Efectivo', 'Mercado Pago', 'Transferencia'] as const).map(
+                            {SETTLE_PAYMENT_METHODS.map(
                               (method) => (
                                 <button
                                   key={method}
@@ -802,7 +828,7 @@ export function SalesTablesView({
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                               {!item.fiadoPaid &&
                                 item.entryType !== 'cobro_fiado' &&
-                                (['Efectivo', 'Mercado Pago', 'Transferencia'] as const).map(
+                                SETTLE_PAYMENT_METHODS.map(
                                   (method) => (
                                     <button
                                       key={method}

@@ -191,16 +191,18 @@ Monitoreo:
 
 ### Cómo mantener margen de CPU sin bajar calidad
 
-1. Mantener el bundle chico y el scope global liviano (hoy: ~283 KiB, startup
+1. Mantener el bundle chico y el scope global liviano (hoy: ~300 KiB, startup
    de 1 ms).
-2. Evitar trabajo duplicado en el arranque del panel: `/api/sales` devuelve lo
-   mismo que la primera llamada a `/api/sync`.
-3. Si hay un solo cliente, se puede bajar la frecuencia del sync (10 s → 15/20
-   s) sin cambiar la experiencia.
-4. El hashing de contraseñas ya vive en el Durable Object (30 s de CPU) y solo
+2. El panel carga una sola vez el historial reciente y luego usa `/api/sync`.
+   El sync trae una ventana de 120 días + fiados/envases abiertos, no la tabla
+   completa, y solo vuelve a leer cuando cambia `data_version`.
+3. El polling corre cada 45 s (antes 10 s) y se refresca al volver a la pestaña
+   o al guardar una venta, así que la experiencia no cambia.
+4. Si necesitás ver ventas viejas, la planilla tiene "Cargar historial"
+   (`/api/sales?all=1`) y el endpoint acepta `from`, `to`, `limit`, `offset`
+   para paginar sin tocar el polling.
+5. El hashing de contraseñas ya vive en el Durable Object (30 s de CPU) y solo
    corre en login/registro, no en cada request.
-5. Si el kiosco acumula miles de ventas, paginar `/api/sync` por fecha en vez
-   de devolver todo el historial en cada cambio.
 
 ## Troubleshooting
 

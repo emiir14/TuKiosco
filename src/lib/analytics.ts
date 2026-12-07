@@ -17,6 +17,15 @@ export const SALE_SOURCE_LABELS: Record<string, string> = {
   manual: '1 clic / Manual',
 };
 
+// Methods a fiado/envase can be settled with. Shared by the counter and the
+// ledger so the three places that render them never drift apart.
+export const SETTLE_PAYMENT_METHODS = [
+  'Efectivo',
+  'Mercado Pago',
+  'Transferencia',
+] as const;
+export type SettlePaymentMethod = (typeof SETTLE_PAYMENT_METHODS)[number];
+
 export function getInitials(name: string, fallback: string = 'TK'): string {
   const parts = name.replace(/\(.*\)/g, '').trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return fallback;

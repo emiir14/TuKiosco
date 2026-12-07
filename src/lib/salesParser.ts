@@ -76,13 +76,6 @@ export function detectExplicitPaymentMethod(text: string): PaymentMethod | null 
   return null;
 }
 
-export function detectPaymentMethod(
-  text: string,
-  fallback: PaymentMethod = 'Efectivo'
-): PaymentMethod {
-  return detectExplicitPaymentMethod(text) ?? fallback;
-}
-
 export function detectExpenseEntry(text: string): boolean {
   const lower = text.toLowerCase();
   return /(?:^|[\s,;])(pagu[eé]|pague|gast[eé]|gaste|saqu[eé]\s+de\s+caja|saque\s+de\s+caja|retiro\s+de\s+caja|caja\s+chica|egreso|gasto\s+de)(?=$|[\s.,;])/i.test(
