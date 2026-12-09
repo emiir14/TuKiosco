@@ -1657,8 +1657,9 @@ test('D1 stock integration deducts "una coca de litro y medio" and restores it o
   } = await import('../../worker/d1Store');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-stock-test-'));
+  let db: ReturnType<typeof createLocalSqliteD1> | undefined;
   try {
-    const db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
     const ctx = await getActiveAuthContext(db, DEMO_OWNER_ID, DEMO_TENANT_ID);
     assert.ok(ctx);
     assert.equal(ctx.tenant.planTier, 'stock');
@@ -1708,6 +1709,7 @@ test('D1 stock integration deducts "una coca de litro y medio" and restores it o
     const cocaAfter = afterUndo.items.find((i) => i.id === cocaBefore.id);
     assert.equal(cocaAfter?.quantity, initialQty);
   } finally {
+    (db as unknown as { close?: () => void } | undefined)?.close?.();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -1834,8 +1836,9 @@ test('D1 stock import and low-stock crossing trigger alert notifications accurat
   } = await import('../../worker/d1Store');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-import-alert-'));
+  let db: ReturnType<typeof createLocalSqliteD1> | undefined;
   try {
-    const db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
     await listStockForTenant(db, DEMO_TENANT_ID);
 
     // 1. Create product above minQuantity -> no low-stock alert yet
@@ -1908,6 +1911,7 @@ test('D1 stock import and low-stock crossing trigger alert notifications accurat
     );
     assert.ok(importAlert);
   } finally {
+    (db as unknown as { close?: () => void } | undefined)?.close?.();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -1972,8 +1976,9 @@ test('D1 createTenantAndOwner and updateTenantPlanTier persist billingCycle acro
   } = await import('../../worker/d1Store');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-billing-cycle-'));
+  let db: ReturnType<typeof createLocalSqliteD1> | undefined;
   try {
-    const db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
     const created = await createTenantAndOwner(db, {
       kioscoName: 'Kiosco Prueba Anual',
       ownerName: 'Lucía Test',
@@ -1996,6 +2001,7 @@ test('D1 createTenantAndOwner and updateTenantPlanTier persist billingCycle acro
     assert.equal(ctx?.tenant.planTier, 'stock');
     assert.equal(ctx?.tenant.billingCycle, 'annual');
   } finally {
+    (db as unknown as { close?: () => void } | undefined)?.close?.();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -102,11 +102,13 @@ import { fetchCloudflareUsage } from './cloudflareUsage';
 import {
   estimateTextTokens,
   getDailyUsage,
+  getUsageMonthTotal,
   getWhatsappMonthStats,
   nextUtcMidnight,
   nextUtcMonthStart,
   recordUsage,
   recordWhatsappInbound,
+  recordWhatsappOutbound,
   utcDay,
   utcMonth,
 } from './usageStore';
@@ -452,6 +454,7 @@ const USAGE_LIMITS = {
   groqWhisperAudioSecondsPerDay: 28_800,
   groqTextRequestsPerDay: 1_000,
   groqTextTokensPerDay: 200_000,
+  metaFreeServiceMessagesPerMonth: 1_000,
 };
 
 function usageMetric(input: {
@@ -566,12 +569,14 @@ app.get('/api/usage/overview', requireUsageAuth, async (c) => {
   const dayReset = nextUtcMidnight(now);
   const monthReset = nextUtcMonthStart(now);
 
-  const [groqUsage, metaUsage, whatsappStats, cloudflare] = await Promise.all([
-    getDailyUsage(c.env.DB, 'groq', day),
-    getDailyUsage(c.env.DB, 'meta', day),
-    getWhatsappMonthStats(c.env.DB, month),
-    fetchCloudflareUsage(c.env),
-  ]);
+  const [groqUsage, metaUsage, whatsappStats, metaOutboundMonth, cloudflare] =
+    await Promise.all([
+      getDailyUsage(c.env.DB, 'groq', day),
+      getDailyUsage(c.env.DB, 'meta', day),
+      getWhatsappMonthStats(c.env.DB, month),
+      getUsageMonthTotal(c.env.DB, 'meta', 'outbound_service_messages', month),
+      fetchCloudflareUsage(c.env),
+    ]);
 
   const averageWorkerCpuMs =
     cloudflare.workers.requests > 0
@@ -743,6 +748,17 @@ app.get('/api/usage/overview', requireUsageAuth, async (c) => {
 
   const metaMetrics: UsageMetricView[] = [
     usageMetric({
+      id: 'meta_outbound_month',
+      label: 'Respuestas de servicio enviadas este mes',
+      used: metaOutboundMonth,
+      limit: USAGE_LIMITS.metaFreeServiceMessagesPerMonth,
+      unit: 'mensajes',
+      resetAt: monthReset,
+      resetLabel: 'Mensual · día 1 00:00 UTC',
+      approximate: true,
+      note: 'Cada respuesta del bot o confirmación enviada suma 1. Meta otorga ~1.000 mensajes de servicio gratis por número y mes; desde el 1.001 puede cobrar. El saldo exacto no lo expone la API, por eso se estima localmente.',
+    }),
+    usageMetric({
       id: 'meta_inbound_today',
       label: 'Mensajes recibidos hoy',
       used: metaUsage.inbound_messages || 0,
@@ -807,11 +823,12 @@ app.get('/api/usage/overview', requireUsageAuth, async (c) => {
       name: 'WhatsApp · Meta',
       source: 'Medición local',
       available: true,
-      status: 'ok',
+      status: worstUsageStatus(metaMetrics),
       notes: [
-        'Meta no cobra los mensajes que el cliente envía al negocio.',
-        'El bot no responde, así que no genera conversaciones de pago.',
-        'Los mensajes y remitentes se cuentan localmente en D1.',
+        'Los mensajes que el cliente envía al negocio son gratuitos; lo que se mide es lo que respondemos.',
+        'Las respuestas del bot y las confirmaciones de operación cuentan como mensajes de servicio enviados.',
+        'Meta otorga un cupo gratuito mensual por número (~1.000 mensajes de servicio desde octubre 2026) y no publica el saldo restante por API: el contador es una estimación local.',
+        'Si te acercás al cupo, el bot puede seguir respondiendo solo desde el panel para no generar costos.',
       ],
       metrics: metaMetrics,
     },
@@ -2719,6 +2736,9 @@ async function processWhatsappWebhookEvent(
         toPhone: fromPhone,
         text: reply,
       });
+      if (replySent) {
+        await recordWhatsappOutbound(env.DB).catch(() => undefined);
+      }
     } else {
       const tenantVoiceConfig = await getKioscoVoiceConfig(env.DB, tenant.id);
       const { items: drafts, engine } = await parseSalesWithGroqOrLocal(
@@ -2764,6 +2784,9 @@ async function processWhatsappWebhookEvent(
             toPhone: fromPhone,
             text: replyText,
           });
+          if (replySent) {
+            await recordWhatsappOutbound(env.DB).catch(() => undefined);
+          }
         }
       }
     }

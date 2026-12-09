@@ -137,6 +137,43 @@ export async function recordWhatsappInbound(
   ]);
 }
 
+/**
+ * Cuenta las respuestas de servicio que enviamos por WhatsApp. Meta no expone
+ * el saldo restante del cupo gratuito en la Cloud API, así que aproximamos el
+ * consumo localmente: cada envío exitoso (respuesta del bot o confirmación de
+ * operación) suma 1.
+ */
+export async function recordWhatsappOutbound(
+  db: D1Database,
+  amount = 1,
+  day = utcDay()
+): Promise<void> {
+  await recordUsage(db, 'meta', 'outbound_service_messages', amount, day);
+}
+
+/**
+ * Suma una métrica diaria a lo largo de un mes UTC. Se usa para reconstruir el
+ * consumo mensual de Meta (el cupo gratuito es mensual), ya que usage_daily
+ * guarda por día.
+ */
+export async function getUsageMonthTotal(
+  db: D1Database,
+  provider: 'groq' | 'meta' | 'cloudflare',
+  metric: string,
+  month = utcMonth()
+): Promise<number> {
+  await ensureUsageSchema(db);
+  const row = await db
+    .prepare(
+      `SELECT COALESCE(SUM(value), 0) AS total
+       FROM usage_daily
+       WHERE provider = ? AND metric = ? AND substr(day, 1, 7) = ?`
+    )
+    .bind(provider, metric, month)
+    .first<{ total: number }>();
+  return Number(row?.total) || 0;
+}
+
 export async function getWhatsappMonthStats(
   db: D1Database,
   month = utcMonth()

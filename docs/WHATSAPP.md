@@ -1,12 +1,18 @@
-# Bot de WhatsApp de TuKiosco (Cloud API, costo $0)
+# Bot de WhatsApp de TuKiosco (Cloud API, costo controlado)
 
-TuKiosco usa la **WhatsApp Cloud API de Meta** en modo **solo recepción**:
-el kiosco manda textos o audios al número del bot y el sistema los registra
-como ventas. El bot **nunca responde** al chat.
+TuKiosco usa la **WhatsApp Cloud API de Meta** con dos modos según el plan:
 
-Ese detalle es la clave del costo $0: Meta cobra por mensajes que **envía** el
-negocio (plantillas y mensajes de servicio), no por los mensajes que recibe.
-Al no enviar nada, no hay cargos.
+- **Plan Base**: modo **solo recepción** (ingesta silenciosa). El kiosco manda
+  textos o audios y el sistema los registra como ventas. El bot **no responde**.
+- **Planes Bot Asistente y Stock Total**: además de registrar operaciones, el bot
+  **responde consultas** de negocio por WhatsApp y confirma cada operación
+  cargada. Cada envío cuenta como mensaje de servicio.
+
+Meta cobra por mensajes que **envía** el negocio (plantillas y mensajes de
+servicio), no por los que recibe. Desde octubre de 2026 cada número tiene un
+cupo de **1.000 mensajes de servicio gratis por mes**; desde el 1.001 puede
+cobrar. Por eso el envío de respuestas está limitado a los planes con Bot, y el
+panel `/consumos` estima cuántas respuestas se enviaron en el mes.
 
 ## Cómo funciona en el código
 
@@ -23,6 +29,9 @@ Al no enviar nada, no hay cargos.
 - Si el texto/audio no menciona el medio de pago, se usa el configurado en
   **Configuración → Voz → “Medio de pago cuando no lo dictás”**. La venta queda
   marcada como **asumida** para poder revisarla y corregirla.
+- Si el plan incluye Bot (`bot_chat`), una consulta se detecta con
+  `isBusinessQuestion` y se responde con datos reales de la caja; una operación
+  se registra y se confirma con un resumen y el stock actualizado.
 - La respuesta HTTP a Meta es 200 inmediato; el procesamiento corre en
   `waitUntil`.
 
@@ -153,14 +162,16 @@ bot.
 npx wrangler tail
 ```
 
-## Cómo mantenerse en $0
+## Cómo mantenerse dentro de los límites gratuitos
 
 | Regla | Por qué |
 |---|---|
-| No responder mensajes desde el bot | Meta cobra los mensajes enviados por el negocio. |
+| Plan Base: no responder mensajes desde el bot | Meta cobra los mensajes enviados por el negocio. |
+| Bot solo en planes Asistente/Stock | El envío de respuestas queda detrás de `bot_chat`. |
 | No usar plantillas (templates) | Las plantillas se cobran por mensaje. |
 | Usar la Cloud API directo, sin BSP | Los proveedores cobran fee mensual. |
-| Si algún día se agregan respuestas, solo dentro de la ventana de 24 h | Los mensajes de servicio tienen 1.000 gratis/mes por número (desde oct-2026); después se cobran. |
+| Responder solo dentro de la ventana de 24 h | Los mensajes de servicio tienen 1.000 gratis/mes por número (desde oct-2026); después se cobran. |
+| Vigilar `/consumos` | Estima las respuestas enviadas del mes; Meta no publica el saldo restante. |
 | Mantener el volumen bajo los límites de Cloudflare y Groq | Ver tabla abajo. |
 
 ### Límites free relevantes
@@ -168,12 +179,12 @@ npx wrangler tail
 | Recurso | Free | Consumo del bot |
 |---|---|---|
 | Meta: mensajes entrantes | Sin cargo | 1 por mensaje recibido |
-| Meta: mensajes de servicio salientes | 1.000/mes por número | 0 (no responde) |
+| Meta: mensajes de servicio salientes | ~1.000/mes por número | 1 por respuesta del bot o confirmación (solo planes con Bot) |
 | Workers requests | 100.000/día | 1 por mensaje |
 | Workers CPU | 10 ms | El parseo/transcripción corre en `waitUntil`; vigilar audios largos |
 | D1 rows written | 100.000/día | ~2-5 por venta |
 | Groq Whisper turbo | 2.000 req/día, 28.800 audio-seg/día | 1 por audio |
-| Groq gpt-oss-120b | 1.000 req/día | 1 por texto/audio |
+| Groq gpt-oss-120b | 1.000 req/día | 1 por texto/audio o consulta al bot |
 
 Con un kiosco, el uso real es de decenas de mensajes por día: muy lejos de los
 límites.

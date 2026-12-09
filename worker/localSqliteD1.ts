@@ -157,6 +157,11 @@ export function createLocalSqliteD1(dbFilePath?: string): D1Database {
     withSession(): D1DatabaseSession {
       return d1 as unknown as D1DatabaseSession;
     },
+    // Test helper: close the underlying SQLite handle so Windows can delete
+    // the temporary database file. Not part of the D1 API.
+    close(): void {
+      sqlite.close();
+    },
   };
 
   return d1 as unknown as D1Database;
