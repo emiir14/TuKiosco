@@ -1300,3 +1300,706 @@ test('authSecurity rate-limit transitions lock on 5th failed attempt and recover
   assert.equal(usageRules[0].maxFailures, 5);
   assert.equal(usageRules[1].key, 'usage:global');
 });
+
+test('weighed goods by gram and fractional kilo parse accurately without multiplying grams by total price', async () => {
+  const {
+    DEFAULT_KIOSCO_VOICE_CONFIG,
+    parseVoiceTextToStructuredOperations,
+  } = await import('./voicePostprocess');
+
+  const g1 = parseVoiceTextToStructuredOperations(
+    '700 gramos de salame a 5600',
+    DEFAULT_KIOSCO_VOICE_CONFIG
+  ).operations;
+  assert.equal(g1.length, 1);
+  assert.equal(g1[0].quantity, 1);
+  assert.equal(g1[0].unitPrice, 5600);
+  assert.equal(g1[0].totalAmount, 5600);
+  assert.match(g1[0].productName, /Salame \(700 g\)/i);
+
+  const gMissing = parseVoiceTextToStructuredOperations(
+    '700 gramos de salame',
+    DEFAULT_KIOSCO_VOICE_CONFIG
+  ).operations;
+  assert.equal(gMissing.length, 1);
+  assert.equal(gMissing[0].quantity, 1);
+  assert.equal(gMissing[0].unitPrice, 0);
+  assert.ok(gMissing[0].faltantes.includes('monto'));
+  assert.match(gMissing[0].productName, /Salame \(700 g\)/i);
+
+  const gPerKg = parseVoiceTextToStructuredOperations(
+    '700 gramos de salame a 8000 el kilo',
+    DEFAULT_KIOSCO_VOICE_CONFIG
+  ).operations;
+  assert.equal(gPerKg.length, 1);
+  assert.equal(gPerKg[0].quantity, 0.7);
+  assert.equal(gPerKg[0].unitPrice, 8000);
+  assert.equal(gPerKg[0].totalAmount, 5600);
+
+  const gInline = parseSaleTranscript('salame 700 gramos 5600');
+  assert.equal(gInline.length, 1);
+  assert.equal(gInline[0].quantity, 1);
+  assert.equal(gInline[0].unitPrice, 5600);
+  assert.match(gInline[0].productName, /Salame \(700 g\)/i);
+
+  const kPerKg = parseVoiceTextToStructuredOperations(
+    'un kilo y medio de pan a 2000 el kilo',
+    DEFAULT_KIOSCO_VOICE_CONFIG
+  ).operations;
+  assert.equal(kPerKg.length, 1);
+  assert.equal(kPerKg[0].quantity, 1.5);
+  assert.equal(kPerKg[0].unitPrice, 2000);
+  assert.equal(kPerKg[0].totalAmount, 3000);
+
+  const kTotal = parseVoiceTextToStructuredOperations(
+    'un kilo y medio de pan por 3000',
+    DEFAULT_KIOSCO_VOICE_CONFIG
+  ).operations;
+  assert.equal(kTotal.length, 1);
+  assert.equal(kTotal[0].quantity, 1.5);
+  assert.equal(kTotal[0].unitPrice, 2000);
+  assert.equal(kTotal[0].totalAmount, 3000);
+
+  const kTranscript = parseSaleTranscript('un kilo y medio de pan');
+  assert.equal(kTranscript.length, 1);
+  assert.equal(kTranscript[0].quantity, 1.5);
+  assert.equal(kTranscript[0].unitPrice, 0);
+  assert.match(kTranscript[0].productName, /Pan/i);
+});
+
+test('price parser handles payment prepositions, mixed thousands, US commas, and "unos" without dropping prices', async () => {
+  const {
+    DEFAULT_KIOSCO_VOICE_CONFIG,
+    parseVoiceTextToStructuredOperations,
+  } = await import('./voicePostprocess');
+
+  const cases: Array<{ text: string; qty: number; unit: number; total: number; pay?: string }> = [
+    { text: 'coca 1800 en efectivo', qty: 1, unit: 1800, total: 1800, pay: 'Efectivo' },
+    { text: 'coca 1800 por mercado pago', qty: 1, unit: 1800, total: 1800, pay: 'Mercado Pago' },
+    { text: 'coca 1800 con tarjeta', qty: 1, unit: 1800, total: 1800, pay: 'Tarjeta' },
+    { text: 'vendí 2 cocas a $1,800', qty: 2, unit: 1800, total: 3600 },
+    { text: 'pan a 2 mil 500', qty: 1, unit: 2500, total: 2500 },
+    { text: '15 mil de flete en efectivo', qty: 1, unit: 15000, total: 15000, pay: 'Efectivo' },
+    { text: 'vendí unos caramelos a 500', qty: 1, unit: 500, total: 500 },
+    { text: '1800 pesos de pan', qty: 1, unit: 1800, total: 1800 },
+  ];
+
+  for (const c of cases) {
+    const ops = parseVoiceTextToStructuredOperations(c.text, DEFAULT_KIOSCO_VOICE_CONFIG).operations;
+    assert.equal(ops.length, 1, `Expected 1 op for "${c.text}"`);
+    assert.equal(ops[0].quantity, c.qty, `Qty mismatch for "${c.text}"`);
+    assert.equal(ops[0].unitPrice, c.unit, `UnitPrice mismatch for "${c.text}"`);
+    assert.equal(ops[0].totalAmount, c.total, `Total mismatch for "${c.text}"`);
+    if (c.pay) assert.equal(ops[0].paymentMethod, c.pay);
+  }
+});
+
+test('extractStructuredOperations repairs formatted prices, gram explosions, and missing prices from Groq', async () => {
+  const { extractStructuredOperations } = await import('../../worker/groq');
+  const { DEFAULT_KIOSCO_VOICE_CONFIG } = await import('./voicePostprocess');
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  operations: [
+                    {
+                      tipo: 'venta',
+                      textoCrudo: '700 gramos de salame a 5600',
+                      productName: 'Salame',
+                      category: 'Almacén',
+                      quantity: 700,
+                      unitPrice: '$5.600',
+                      paymentMethod: null,
+                      confianza: 0.9,
+                      faltantes: [],
+                    },
+                    {
+                      tipo: 'venta',
+                      textoCrudo: 'coca 1800 en efectivo',
+                      productName: 'Coca Cola',
+                      category: 'Bebidas',
+                      quantity: 1,
+                      unitPrice: 0,
+                      paymentMethod: 'Efectivo',
+                      confianza: 0.5,
+                      faltantes: ['monto'],
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const result = await extractStructuredOperations(
+      '700 gramos de salame a 5600 y coca 1800 en efectivo',
+      DEFAULT_KIOSCO_VOICE_CONFIG,
+      'gsk_test_mock_key_value_12345'
+    );
+
+    assert.equal(result.operations.length, 2);
+    assert.equal(result.operations[0].quantity, 1);
+    assert.equal(result.operations[0].unitPrice, 5600);
+    assert.equal(result.operations[0].totalAmount, 5600);
+    assert.match(result.operations[0].productName, /700 g/);
+
+    assert.equal(result.operations[1].unitPrice, 1800);
+    assert.equal(result.operations[1].totalAmount, 1800);
+    assert.equal(result.operations[1].faltantes.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('PLAN_CATALOG defines exact ARS pricing ($30k, $40k, $70k) and tier capabilities', async () => {
+  const {
+    PLAN_CATALOG,
+    getPlanDefinition,
+    hasPlanCapability,
+    normalizePlanTier,
+  } = await import('./plans');
+
+  assert.equal(PLAN_CATALOG.length, 3);
+  assert.equal(getPlanDefinition('base').priceArs, 30000);
+  assert.equal(getPlanDefinition('asistente').priceArs, 40000);
+  assert.equal(getPlanDefinition('stock').priceArs, 70000);
+  assert.equal(normalizePlanTier('unknown'), 'base');
+
+  assert.equal(hasPlanCapability('base', 'core'), true);
+  assert.equal(hasPlanCapability('base', 'bot_chat'), false);
+  assert.equal(hasPlanCapability('base', 'stock_sync'), false);
+
+  assert.equal(hasPlanCapability('asistente', 'core'), true);
+  assert.equal(hasPlanCapability('asistente', 'bot_chat'), true);
+  assert.equal(hasPlanCapability('asistente', 'stock_sync'), false);
+
+  assert.equal(hasPlanCapability('stock', 'core'), true);
+  assert.equal(hasPlanCapability('stock', 'bot_chat'), true);
+  assert.equal(hasPlanCapability('stock', 'stock_sync'), true);
+});
+
+test('stockMatcher normalizes "litro y medio" and weighed goods ("Salame (700 g)") accurately', async () => {
+  const { computeStockDeltaForSale, findBestStockMatch } = await import('./stockMatcher');
+
+  const stock = [
+    {
+      id: 'st-coca-15',
+      tenantId: 't1',
+      name: 'Coca Cola 1.5L',
+      category: 'Bebidas' as const,
+      unit: 'unidad' as const,
+      quantity: 18,
+      minQuantity: 6,
+      aliases: ['coca de litro y medio', 'coca 1.5l', 'coca 1,5 litros'],
+      updatedAt: '2026-12-08T10:00:00.000Z',
+      createdAt: '2026-12-08T10:00:00.000Z',
+    },
+    {
+      id: 'st-salame',
+      tenantId: 't1',
+      name: 'Salame',
+      category: 'Almacén' as const,
+      unit: 'kg' as const,
+      quantity: 4.5,
+      minQuantity: 1,
+      aliases: ['salame milan', 'salame por peso'],
+      updatedAt: '2026-12-08T10:00:00.000Z',
+      createdAt: '2026-12-08T10:00:00.000Z',
+    },
+  ];
+
+  const cocaMatch = findBestStockMatch('una coca de litro y medio', stock);
+  assert.equal(cocaMatch?.item.id, 'st-coca-15');
+  assert.equal(
+    computeStockDeltaForSale(
+      { productName: 'una coca de litro y medio', quantity: 1, entryType: 'sale' },
+      cocaMatch!.item
+    ),
+    -1
+  );
+  assert.equal(
+    computeStockDeltaForSale(
+      { productName: 'una coca de litro y medio', quantity: 6, entryType: 'compra' },
+      cocaMatch!.item
+    ),
+    6
+  );
+
+  const salameMatch = findBestStockMatch('Salame (700 g)', stock);
+  assert.equal(salameMatch?.item.id, 'st-salame');
+  assert.equal(
+    computeStockDeltaForSale(
+      { productName: 'Salame (700 g)', quantity: 1, entryType: 'sale' },
+      salameMatch!.item
+    ),
+    -0.7
+  );
+});
+
+test('botAssistant answers business questions deterministically with live sales, cash, fiados, and stock', async () => {
+  const {
+    answerBusinessQuestionLocally,
+    buildBusinessAssistantContext,
+    formatWhatsappOperationReply,
+    isBusinessQuestion,
+  } = await import('./botAssistant');
+
+  assert.equal(isBusinessQuestion('¿Cuánto vendí hoy?'), true);
+  assert.equal(isBusinessQuestion('Cuanto queda de coca 1.5L'), true);
+  assert.equal(isBusinessQuestion('Vendí 1 coca 500ml a 1800'), false);
+
+  const now = new Date();
+  const isoNow = now.toISOString();
+  const ctx = buildBusinessAssistantContext({
+    tenant: { name: 'Kiosco El Sol', planTier: 'stock' },
+    now,
+    sales: [
+      {
+        id: 's1',
+        tenantId: 't1',
+        createdByProfileId: 'p1',
+        createdByName: 'Carlos',
+        productName: 'Coca Cola 1.5L',
+        category: 'Bebidas',
+        quantity: 2,
+        unitPrice: 3200,
+        totalPrice: 6400,
+        paymentMethod: 'Efectivo',
+        source: 'web_audio',
+        entryType: 'sale',
+        createdAt: isoNow,
+        updatedAt: isoNow,
+      },
+      {
+        id: 's2',
+        tenantId: 't1',
+        createdByProfileId: 'p1',
+        createdByName: 'Carlos',
+        productName: 'Yerba',
+        category: 'Almacén',
+        quantity: 1,
+        unitPrice: 3000,
+        totalPrice: 3000,
+        paymentMethod: 'Fiado',
+        customerName: 'Marta',
+        source: 'web_texto',
+        entryType: 'sale',
+        createdAt: isoNow,
+        updatedAt: isoNow,
+      },
+    ],
+    stockItems: [
+      {
+        id: 'st1',
+        tenantId: 't1',
+        name: 'Speed Unlimited Lata 250ml',
+        category: 'Bebidas',
+        unit: 'unidad',
+        quantity: 3,
+        minQuantity: 6,
+        aliases: ['speed'],
+        updatedAt: isoNow,
+        createdAt: isoNow,
+      },
+    ],
+  });
+
+  const salesReply = answerBusinessQuestionLocally('¿Cuánto vendí hoy?', ctx);
+  assert.match(salesReply, /9\.400/);
+  const cashReply = answerBusinessQuestionLocally('¿Cuánta plata tengo en efectivo en el cajón?', ctx);
+  assert.match(cashReply, /6\.400/);
+
+  const fiadoReply = answerBusinessQuestionLocally('¿Quién me debe fiado?', ctx);
+  assert.match(fiadoReply, /Marta/);
+
+  const stockReply = answerBusinessQuestionLocally('¿Qué productos tienen bajo stock?', ctx);
+  assert.match(stockReply, /Speed Unlimited/);
+
+  const waConfirm = formatWhatsappOperationReply({
+    summaryLines: ['1x Coca Cola 1.5L ($3.200)'],
+    stockUpdates: [
+      {
+        stockItemId: 'st-coca',
+        stockItemName: 'Coca Cola 1.5L',
+        saleProductName: 'Coca Cola 1.5L',
+        delta: -1,
+        previousQuantity: 18,
+        newQuantity: 17,
+        unit: 'unidad',
+        lowStock: false,
+      },
+    ],
+  });
+  assert.match(waConfirm, /Coca Cola 1\.5L/);
+  assert.match(waConfirm, /17 unidad/);
+});
+
+test('D1 stock integration deducts "una coca de litro y medio" and restores it on undo/delete', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createLocalSqliteD1 } = await import('../../worker/localSqliteD1');
+  const {
+    DEMO_OWNER_ID,
+    DEMO_TENANT_ID,
+    deleteSaleItem,
+    getActiveAuthContext,
+    insertSalesItems,
+    listStockForTenant,
+  } = await import('../../worker/d1Store');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-stock-test-'));
+  try {
+    const db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    const ctx = await getActiveAuthContext(db, DEMO_OWNER_ID, DEMO_TENANT_ID);
+    assert.ok(ctx);
+    assert.equal(ctx.tenant.planTier, 'stock');
+
+    const before = await listStockForTenant(db, DEMO_TENANT_ID);
+    const cocaBefore = before.items.find((i) => i.name === 'Coca Cola 1.5L');
+    assert.ok(cocaBefore);
+    const initialQty = cocaBefore.quantity;
+
+    const inserted = await insertSalesItems(db, {
+      tenantId: DEMO_TENANT_ID,
+      profileId: DEMO_OWNER_ID,
+      profileName: ctx.profile.fullName,
+      source: 'web_texto',
+      rawTranscript: 'vendí una coca de litro y medio a 3200',
+      drafts: [
+        {
+          productName: 'Coca de litro y medio',
+          category: 'Bebidas',
+          quantity: 1,
+          unitPrice: 3200,
+          paymentMethod: 'Efectivo',
+          entryType: 'sale',
+        },
+      ],
+    });
+
+    assert.equal(inserted.items.length, 1);
+    assert.equal(inserted.stockUpdates.length, 1);
+    assert.equal(inserted.stockUpdates[0].stockItemId, cocaBefore.id);
+    assert.equal(inserted.stockUpdates[0].delta, -1);
+    assert.equal(inserted.stockUpdates[0].newQuantity, initialQty - 1);
+
+    const mid = await listStockForTenant(db, DEMO_TENANT_ID);
+    const cocaMid = mid.items.find((i) => i.id === cocaBefore.id);
+    assert.equal(cocaMid?.quantity, initialQty - 1);
+
+    const deleted = await deleteSaleItem(
+      db,
+      inserted.items[0].id,
+      DEMO_TENANT_ID,
+      ctx.profile.fullName
+    );
+    assert.equal(deleted, true);
+
+    const afterUndo = await listStockForTenant(db, DEMO_TENANT_ID);
+    const cocaAfter = afterUndo.items.find((i) => i.id === cocaBefore.id);
+    assert.equal(cocaAfter?.quantity, initialQty);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('notificationAlerts detects only post-hydration unread notifications and degrades safely outside browser', async () => {
+  const {
+    detectNewNotifications,
+    getBrowserNotificationPermission,
+    playNotificationChime,
+    showNativeBrowserNotification,
+  } = await import('./notificationAlerts');
+
+  const seen = new Set<string>();
+  const baseNotif = {
+    tenantId: 't-1',
+    category: 'sale' as const,
+    title: 'Venta registrada',
+    body: 'Coca Cola 1.5L',
+    targetTab: 'sales' as const,
+    createdAt: new Date().toISOString(),
+  };
+
+  // Initial hydration seeds seen IDs without triggering popups
+  const initialFresh = detectNewNotifications(
+    [
+      { ...baseNotif, id: 'n-1', read: false },
+      { ...baseNotif, id: 'n-2', read: true },
+    ],
+    seen,
+    false
+  );
+  assert.equal(initialFresh.length, 0);
+  assert.equal(seen.size, 2);
+
+  // Subsequent sync emits only new unread notifications (ignores read ones & duplicates)
+  const secondFresh = detectNewNotifications(
+    [
+      { ...baseNotif, id: 'n-3', read: false },
+      { ...baseNotif, id: 'n-4', read: true },
+      { ...baseNotif, id: 'n-1', read: false },
+    ],
+    seen,
+    true
+  );
+  assert.equal(secondFresh.length, 1);
+  assert.equal(secondFresh[0].id, 'n-3');
+
+  // Re-poll with n-3 still present must not re-fire
+  const thirdFresh = detectNewNotifications(
+    [{ ...baseNotif, id: 'n-3', read: false }],
+    seen,
+    true
+  );
+  assert.equal(thirdFresh.length, 0);
+
+  // Non-DOM Node runtime guards
+  assert.equal(getBrowserNotificationPermission(), 'unsupported');
+  assert.equal(await playNotificationChime('sale'), false);
+  assert.equal(
+    await showNativeBrowserNotification({
+      id: 'n-3',
+      title: 'Test',
+      body: 'Body',
+      targetTab: 'notifications',
+    }),
+    false
+  );
+});
+
+test('stockImport parses Excel/CSV/TXT formats, Argentine prices, unit normalization, and duplicates', async () => {
+  const {
+    parseFlexibleNumber,
+    parseStockImportMatrix,
+    parseStockImportText,
+  } = await import('./stockImport');
+
+  assert.equal(parseFlexibleNumber('$ 2.850,50'), 2850.5);
+  assert.equal(parseFlexibleNumber('1.200'), 1200);
+  assert.equal(parseFlexibleNumber('3,5'), 3.5);
+
+  const csvResult = parseStockImportText(
+    [
+      'Producto;Rubro;Unidad;Stock;Minimo;Precio venta;Costo;Aliases',
+      '"Coca Cola 1.5L";Bebidas;unidad;18;6;"$ 2.850,00";"$ 1.950";"coca 1.5, coca litro y medio"',
+      '"Salame Milán";Almacén;kg;3,5;1;14500;9800;"salame"',
+      '"Coca Cola 1.5L";Bebidas;unidad;2;6;"$ 2.900";"";"otra coca"',
+      'TOTAL;; ;23,5;;20250;;',
+    ].join('\n')
+  );
+
+  assert.equal(csvResult.rows.length, 2);
+  assert.equal(csvResult.skippedRows, 1); // Skips TOTAL row
+  assert.equal(csvResult.rows[0].name, 'Coca Cola 1.5L');
+  assert.equal(csvResult.rows[0].quantity, 20); // 18 + 2 deduplicated
+  assert.equal(csvResult.rows[0].salePrice, 2900);
+  assert.equal(csvResult.rows[0].unit, 'unidad');
+  assert.equal(csvResult.rows[1].name, 'Salame Milán');
+  assert.equal(csvResult.rows[1].unit, 'kg');
+  assert.equal(csvResult.rows[1].quantity, 3.5);
+
+  // Headerless matrix fallback
+  const headerless = parseStockImportMatrix([
+    ['Alfajor Jorgito', '25', '$ 950'],
+    ['Agua 500ml', '3', '1200'],
+  ]);
+  assert.equal(headerless.rows.length, 2);
+  assert.equal(headerless.rows[0].quantity, 25);
+  assert.equal(headerless.rows[0].salePrice, 950);
+  assert.equal(headerless.rows[1].quantity, 3);
+});
+
+test('D1 stock import and low-stock crossing trigger alert notifications accurately', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createLocalSqliteD1 } = await import('../../worker/localSqliteD1');
+  const {
+    DEMO_TENANT_ID,
+    adjustStockItem,
+    bulkImportStockItems,
+    createStockItem,
+    listNotificationsForTenant,
+    listStockForTenant,
+  } = await import('../../worker/d1Store');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-import-alert-'));
+  try {
+    const db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    await listStockForTenant(db, DEMO_TENANT_ID);
+
+    // 1. Create product above minQuantity -> no low-stock alert yet
+    const created = await createStockItem(db, {
+      tenantId: DEMO_TENANT_ID,
+      name: 'Guaymallén Blanco Test',
+      category: 'Golosinas',
+      unit: 'unidad',
+      quantity: 5,
+      minQuantity: 4,
+      salePrice: 600,
+      actorName: 'Carlos',
+    });
+
+    // Cross into <= minQuantity -> triggers alert notification targeting 'stock'
+    await adjustStockItem(
+      db,
+      created.id,
+      DEMO_TENANT_ID,
+      -2,
+      'Prueba stock bajo',
+      'Carlos'
+    );
+
+    const notifsAfterAdjust = await listNotificationsForTenant(db, DEMO_TENANT_ID);
+    const adjustAlert = notifsAfterAdjust.find(
+      (n) =>
+        n.category === 'alert' &&
+        n.targetTab === 'stock' &&
+        n.body.includes('Guaymallén Blanco Test')
+    );
+    assert.ok(adjustAlert);
+
+    // 2. Bulk import with upsert + low-stock item
+    const importRes = await bulkImportStockItems(db, {
+      tenantId: DEMO_TENANT_ID,
+      actorName: 'Carlos',
+      mode: 'upsert',
+      rows: [
+        {
+          name: 'Guaymallén Blanco Test',
+          category: 'Golosinas',
+          unit: 'unidad',
+          quantity: 30,
+          minQuantity: 5,
+          salePrice: 650,
+        },
+        {
+          name: 'Sprite 500ml Importada',
+          category: 'Bebidas',
+          unit: 'unidad',
+          quantity: 2,
+          minQuantity: 6,
+          salePrice: 1750,
+        },
+      ],
+    });
+
+    assert.equal(importRes.importedCount, 1);
+    assert.equal(importRes.updatedCount, 1);
+    assert.equal(importRes.lowStockItems.length, 1);
+    assert.equal(importRes.lowStockItems[0].name, 'Sprite 500ml Importada');
+
+    const notifsAfterImport = await listNotificationsForTenant(db, DEMO_TENANT_ID);
+    const importAlert = notifsAfterImport.find(
+      (n) =>
+        n.category === 'alert' &&
+        n.targetTab === 'stock' &&
+        n.body.includes('Sprite 500ml Importada')
+    );
+    assert.ok(importAlert);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BILLING_CYCLES & calculatePlanPricing apply 15% (6m) and 25% (12m) discounts accurately', async () => {
+  const {
+    BILLING_CYCLES,
+    calculatePlanPricing,
+    normalizeBillingCycle,
+  } = await import('./plans');
+
+  assert.equal(BILLING_CYCLES.length, 3);
+  assert.equal(normalizeBillingCycle('semiannual'), 'semiannual');
+  assert.equal(normalizeBillingCycle('annual'), 'annual');
+  assert.equal(normalizeBillingCycle('invalid'), 'monthly');
+
+  // Plan Base ($30.000)
+  const baseSemi = calculatePlanPricing(30000, 'semiannual');
+  assert.equal(baseSemi.discountPercent, 15);
+  assert.equal(baseSemi.effectiveMonthlyArs, 25500);
+  assert.equal(baseSemi.totalArs, 153000);
+  assert.equal(baseSemi.savingsArs, 27000);
+
+  const baseAnnual = calculatePlanPricing(30000, 'annual');
+  assert.equal(baseAnnual.discountPercent, 25);
+  assert.equal(baseAnnual.effectiveMonthlyArs, 22500);
+  assert.equal(baseAnnual.totalArs, 270000);
+  assert.equal(baseAnnual.savingsArs, 90000);
+
+  // Plan Bot Asistente ($40.000)
+  const botSemi = calculatePlanPricing(40000, 'semiannual');
+  assert.equal(botSemi.effectiveMonthlyArs, 34000);
+  assert.equal(botSemi.totalArs, 204000);
+  assert.equal(botSemi.savingsArs, 36000);
+
+  const botAnnual = calculatePlanPricing(40000, 'annual');
+  assert.equal(botAnnual.effectiveMonthlyArs, 30000);
+  assert.equal(botAnnual.totalArs, 360000);
+  assert.equal(botAnnual.savingsArs, 120000);
+
+  // Plan Stock Total ($70.000)
+  const stockSemi = calculatePlanPricing(70000, 'semiannual');
+  assert.equal(stockSemi.effectiveMonthlyArs, 59500);
+  assert.equal(stockSemi.totalArs, 357000);
+  assert.equal(stockSemi.savingsArs, 63000);
+
+  const stockAnnual = calculatePlanPricing(70000, 'annual');
+  assert.equal(stockAnnual.effectiveMonthlyArs, 52500);
+  assert.equal(stockAnnual.totalArs, 630000);
+  assert.equal(stockAnnual.savingsArs, 210000);
+});
+
+test('D1 createTenantAndOwner and updateTenantPlanTier persist billingCycle across cycles', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createLocalSqliteD1 } = await import('../../worker/localSqliteD1');
+  const {
+    createTenantAndOwner,
+    getActiveAuthContext,
+    updateTenantPlanTier,
+  } = await import('../../worker/d1Store');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-billing-cycle-'));
+  try {
+    const db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    const created = await createTenantAndOwner(db, {
+      kioscoName: 'Kiosco Prueba Anual',
+      ownerName: 'Lucía Test',
+      email: 'lucia-ciclo@tukiosco.test',
+      password: 'Password123!',
+      whatsappPhone: '+5491155550000',
+      planTier: 'asistente',
+      billingCycle: 'semiannual',
+    });
+
+    assert.equal(created.tenant.planTier, 'asistente');
+    assert.equal(created.tenant.billingCycle, 'semiannual');
+
+    const updated = await updateTenantPlanTier(db, created.tenant.id, 'stock', 'annual');
+    assert.ok(updated);
+    assert.equal(updated.planTier, 'stock');
+    assert.equal(updated.billingCycle, 'annual');
+
+    const ctx = await getActiveAuthContext(db, created.profile.id, created.tenant.id);
+    assert.equal(ctx?.tenant.planTier, 'stock');
+    assert.equal(ctx?.tenant.billingCycle, 'annual');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
+

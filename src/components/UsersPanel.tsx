@@ -138,7 +138,10 @@ export function UsersPanel({
           shiftEnd: addShiftEnd,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        profile: TenantProfile;
+        error?: string;
+      };
       if (!res.ok) {
         setAddError(data.error || 'No se pudo crear el usuario.');
         return;
@@ -189,7 +192,10 @@ export function UsersPanel({
           shiftEnd: editShiftEnd,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        profile: TenantProfile;
+        error?: string;
+      };
       if (!res.ok) {
         setEditError(data.error || 'No se pudo actualizar el usuario.');
         return;
@@ -218,7 +224,10 @@ export function UsersPanel({
       },
       body: JSON.stringify({ active: !user.active }),
     });
-    const data = await res.json();
+    const data = (await res.json()) as {
+      profile: TenantProfile;
+      error?: string;
+    };
     if (!res.ok) {
       setFeedback({
         type: 'error',
@@ -242,7 +251,7 @@ export function UsersPanel({
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` },
     });
-    const data = await res.json();
+    const data = (await res.json()) as { error?: string };
     if (!res.ok) {
       setFeedback({
         type: 'error',

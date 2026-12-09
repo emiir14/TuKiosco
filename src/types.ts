@@ -171,12 +171,126 @@ export interface TenantProfile {
 
 export type SubscriptionStatus = 'active' | 'paused';
 
+export type PlanTier = 'base' | 'asistente' | 'stock';
+
+export type BillingCycle = 'monthly' | 'semiannual' | 'annual';
+
+export interface BillingCycleOption {
+  id: BillingCycle;
+  label: string;
+  shortLabel: string;
+  months: number;
+  discountPercent: number;
+  badge?: string;
+}
+
+export interface PlanPriceBreakdown {
+  cycle: BillingCycle;
+  months: number;
+  discountPercent: number;
+  regularMonthlyArs: number;
+  effectiveMonthlyArs: number;
+  regularTotalArs: number;
+  totalArs: number;
+  savingsArs: number;
+}
+
+export interface BankTransferConfig {
+  configured: boolean;
+  alias: string;
+  cbu: string;
+  holderName: string;
+  bankName: string;
+  cuit: string;
+  whatsappDigits: string;
+  supportEmail: string;
+  acceptsCards: boolean;
+}
+
+export type PlanCapability = 'core' | 'bot_chat' | 'whatsapp_reply' | 'stock_sync';
+
+export interface PlanDefinition {
+  id: PlanTier;
+  name: string;
+  shortName: string;
+  priceArs: number;
+  tagline: string;
+  badge?: string;
+  highlighted?: boolean;
+  includesPreviousLabel?: string;
+  features: string[];
+  capabilities: PlanCapability[];
+}
+
+export type StockUnit = 'unidad' | 'kg' | 'g' | 'litro';
+
+export interface StockItem {
+  id: string;
+  tenantId: string;
+  name: string;
+  category: ProductCategory;
+  unit: StockUnit;
+  quantity: number;
+  minQuantity: number;
+  salePrice?: number;
+  costPrice?: number;
+  aliases: string[];
+  updatedAt: string;
+  createdAt: string;
+}
+
+export type StockMovementReason =
+  | 'sale_deduction'
+  | 'compra_addition'
+  | 'sale_reversal'
+  | 'sale_edit_adjustment'
+  | 'manual_adjustment'
+  | 'initial_stock';
+
+export interface StockMovement {
+  id: string;
+  tenantId: string;
+  stockItemId: string;
+  stockItemName: string;
+  saleItemId?: string;
+  delta: number;
+  previousQuantity: number;
+  newQuantity: number;
+  reason: StockMovementReason;
+  note?: string;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface StockDeductionSummary {
+  stockItemId: string;
+  stockItemName: string;
+  unit: StockUnit;
+  delta: number;
+  previousQuantity: number;
+  newQuantity: number;
+  lowStock: boolean;
+  saleProductName: string;
+}
+
+export interface BotChatMessage {
+  id: string;
+  tenantId: string;
+  role: 'user' | 'assistant';
+  channel: 'web' | 'whatsapp';
+  content: string;
+  createdByName?: string;
+  createdAt: string;
+}
+
 export interface TenantInfo {
   id: string;
   name: string;
   whatsappPhone: string;
   webhookToken: string;
   isDemo: boolean;
+  planTier?: PlanTier;
+  billingCycle?: BillingCycle;
   subscriptionStatus?: SubscriptionStatus;
   pausedAt?: string;
   referralCode?: string;
@@ -287,6 +401,9 @@ export type NotificationCategory =
 export type NotificationTargetTab =
   | 'overview'
   | 'sales'
+  | 'stock'
+  | 'assistant'
+  | 'plans'
   | 'whatsapp'
   | 'notifications'
   | 'users';
@@ -302,4 +419,3 @@ export interface AppNotification {
   amountLabel?: string;
   createdAt: string;
 }
-

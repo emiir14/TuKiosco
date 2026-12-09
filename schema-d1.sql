@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS tenants (
   whatsapp_phone TEXT NOT NULL DEFAULT '+54 9 11 0000-0000',
   webhook_token TEXT NOT NULL UNIQUE,
   is_demo INTEGER NOT NULL DEFAULT 0,
+  plan_tier TEXT NOT NULL DEFAULT 'base' CHECK (plan_tier IN ('base', 'asistente', 'stock')),
+  billing_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK (billing_cycle IN ('monthly', 'semiannual', 'annual')),
   subscription_status TEXT NOT NULL DEFAULT 'active' CHECK (subscription_status IN ('active', 'paused')),
   paused_at TEXT,
   referral_code TEXT UNIQUE,
@@ -193,6 +195,53 @@ CREATE TABLE IF NOT EXISTS login_rate_limits (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS stock_items (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'Varios',
+  unit TEXT NOT NULL DEFAULT 'unidad' CHECK (unit IN ('unidad', 'kg', 'g', 'litro')),
+  quantity REAL NOT NULL DEFAULT 0,
+  min_quantity REAL NOT NULL DEFAULT 5,
+  sale_price REAL,
+  cost_price REAL,
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_tenant_name ON stock_items (tenant_id, name);
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  stock_item_id TEXT NOT NULL REFERENCES stock_items(id) ON DELETE CASCADE,
+  stock_item_name TEXT NOT NULL,
+  sale_item_id TEXT,
+  delta REAL NOT NULL,
+  previous_quantity REAL NOT NULL,
+  new_quantity REAL NOT NULL,
+  reason TEXT NOT NULL,
+  note TEXT,
+  created_by_name TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stock_movements_tenant_created ON stock_movements (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stock_movements_sale ON stock_movements (sale_item_id);
+
+CREATE TABLE IF NOT EXISTS bot_messages (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  channel TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web', 'whatsapp')),
+  content TEXT NOT NULL,
+  created_by_name TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_messages_tenant_created ON bot_messages (tenant_id, created_at ASC);
+
 -- Cheap change detection for the foreground dashboard sync.
 -- Single-line bodies: D1's remote SQL parser is sensitive to newlines inside
 -- trigger definitions.
@@ -202,3 +251,9 @@ CREATE TRIGGER IF NOT EXISTS trg_sales_items_ad AFTER DELETE ON sales_items BEGI
 CREATE TRIGGER IF NOT EXISTS trg_notifications_ai AFTER INSERT ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
 CREATE TRIGGER IF NOT EXISTS trg_notifications_au AFTER UPDATE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
 CREATE TRIGGER IF NOT EXISTS trg_notifications_ad AFTER DELETE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_stock_items_ai AFTER INSERT ON stock_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_stock_items_au AFTER UPDATE ON stock_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_stock_items_ad AFTER DELETE ON stock_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_bot_messages_ai AFTER INSERT ON bot_messages BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END;
+CREATE TRIGGER IF NOT EXISTS trg_bot_messages_ad AFTER DELETE ON bot_messages BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END;
+

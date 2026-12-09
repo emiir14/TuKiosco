@@ -7,7 +7,14 @@ import type {
   VoiceGlossaryEntry,
   VoiceOperationType,
 } from '../types';
-import { detectExplicitPaymentMethod, inferCategory } from './salesParser';
+import {
+  detectExplicitPaymentMethod,
+  extractWeightedSaleFields,
+  inferCategory,
+  mergeMixedThousandsTokens,
+  normalizeFractionalQuantities,
+  normalizeNumericSeparators,
+} from './salesParser';
 
 export const DEFAULT_ENVASE_RATIOS: EnvaseRatiosConfig = {
   cajon: 12,
@@ -350,17 +357,15 @@ export function normalizeArgentineNumbersAndUnits(
 ): NormalizedVoiceTextResult {
   const ambiguousTokens: string[] = [];
   const ambiguousMatches = rawText.matchAll(
-    /\b(milqui|unos?\s+(?:[a-záéíóúñ]+|\d+)|como\s+\d+|ponele\s+\d+|aprox(?:imadamente)?\s+\d+|m[aá]s\s+o\s+menos\s+\d+)\b/gi
+    /\b(milqui|unos?\s+(?:\d+|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|quince|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|doscientos|trescientos|cuatrocientos|quinientos|mil|lucas?)|como\s+\d+|ponele\s+\d+|aprox(?:imadamente)?\s+\d+|m[aá]s\s+o\s+menos\s+\d+)\b/gi
   );
   for (const m of ambiguousMatches) {
     if (m[0]) ambiguousTokens.push(m[0].trim());
   }
 
-  // Convert Argentine thousands separator ("2.500" -> "2500", "$15.000" -> "$15000")
-  // and Argentine decimal comma ("2,25" -> "2.25", "2,5" -> "2.5")
-  let text = rawText
-    .replace(/(\$?\b\d{1,3})\.(\d{3})\b/g, '$1$2')
-    .replace(/(\d),(\d{1,2})\b/g, '$1.$2');
+  // Convert Argentine/US thousands separators ("2.500", "$1,800", "15,000")
+  // and decimal commas ("2,25" -> "2.25", "1,5" -> "1.5")
+  let text = normalizeNumericSeparators(rawText);
 
   // Tokenize preserving whitespace/punctuation carefully to replace multi-word Spanish numbers
   const words = text.split(/(\s+)/);
@@ -378,7 +383,21 @@ export function normalizeArgentineNumbersAndUnits(
     const wordCore = punctMatch ? punctMatch[1] : token;
     const trailingPunct = punctMatch ? punctMatch[2] : '';
 
-    if (isNumberWordToken(wordCore) && wordCore.toLowerCase() !== 'y') {
+    const lowerCore = wordCore.toLowerCase();
+    const prevNonWsToken = [...out].reverse().find((t) => !/^\s+$/.test(t));
+    const followsNumericDigits = Boolean(
+      prevNonWsToken && /\d$/.test(prevNonWsToken.replace(/[.,;!?]+$/, ''))
+    );
+
+    if (
+      followsNumericDigits &&
+      (lowerCore === 'mil' || lowerCore === 'luca' || lowerCore === 'lucas')
+    ) {
+      out.push(token);
+      continue;
+    }
+
+    if (isNumberWordToken(wordCore) && lowerCore !== 'y') {
       // Collect contiguous number sequence across spaces (up to 6 word tokens)
       const seqWords: string[] = [wordCore];
       let endIdx = i;
@@ -453,14 +472,8 @@ export function normalizeArgentineNumbersAndUnits(
     out.push(token);
   }
 
-  // Handle "2 lucas" / "1.5 lucas" (number followed by luca/lucas)
-  let merged = out
-    .join('')
-    .replace(/\b(\d+(?:\.\d+)?)\s+lucas?\b/gi, (_, numStr) =>
-      String(Math.round(Number(numStr) * 1000))
-    )
-    .replace(/\s+/g, ' ')
-    .trim();
+  // Merge mixed "15 mil" -> "15000", "2 mil 500" -> "2500", "2 lucas" -> "2000"
+  const merged = mergeMixedThousandsTokens(out.join(''));
 
   return {
     normalizedText: merged,
@@ -468,94 +481,7 @@ export function normalizeArgentineNumbersAndUnits(
   };
 }
 
-const MEASURE_UNIT =
-  '(?:kilos?|kilogramos?|kg|litros?|lts?|lt|mililitros?|ml|cc|gramos?|grs?|gr|docenas?|unidades?|u|botellas?|paquetes?|cajas?|cajones?|bolsas?|sobres?|latas?|frascos?|metros?|m)';
-
-function roundQuantity(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
-
-/**
- * Converts spoken fractional quantities ("kilo y medio", "medio kilo",
- * "tres cuartos de kilo", "1/2 kg", "1 kilo y cuarto") into decimal
- * numbers so the segment splitter and the quantity extractor can handle
- * them without breaking the phrase at the "y".
- */
-export function normalizeFractionalQuantities(input: string): string {
-  let text = input;
-  const num = '(\\d+(?:\\.\\d+)?)';
-  const unit = MEASURE_UNIT;
-
-  // Slash fractions: 1/2, 1/4, 3/4.
-  text = text.replace(/\b(\d+)\s*\/\s*(\d+)\b/g, (match, a, b) => {
-    const denominator = Number(b);
-    if (!denominator) return match;
-    return String(roundQuantity(Number(a) / denominator));
-  });
-
-  // N unit y M cuartos -> N + M * 0.25 unit (after Spanish numbers were
-  // normalized, "tres" may already be "3").
-  text = text.replace(
-    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+(\\d+)\\s+cuartos?\\b`, 'gi'),
-    (_m, n, u, q) => `${roundQuantity(Number(n) + Number(q) * 0.25)} ${u}`
-  );
-
-  // N unit y tres cuartos -> N.75 unit
-  text = text.replace(
-    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+tres\\s+cuartos?\\b`, 'gi'),
-    (_m, n, u) => `${roundQuantity(Number(n) + 0.75)} ${u}`
-  );
-
-  // N unit y cuarto -> N.25 unit
-  text = text.replace(
-    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+cuartos?\\b`, 'gi'),
-    (_m, n, u) => `${roundQuantity(Number(n) + 0.25)} ${u}`
-  );
-
-  // N unit y medio/media -> N.5 unit
-  text = text.replace(
-    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+(?:medio|media)\\b`, 'gi'),
-    (_m, n, u) => `${roundQuantity(Number(n) + 0.5)} ${u}`
-  );
-
-  // N y medio/media unit -> N.5 unit
-  text = text.replace(
-    new RegExp(`\\b${num}\\s+y\\s+(?:medio|media)\\s+(${unit})\\b`, 'gi'),
-    (_m, n, u) => `${roundQuantity(Number(n) + 0.5)} ${u}`
-  );
-
-  // N cuartos de unit -> N * 0.25 unit
-  text = text.replace(
-    new RegExp(`\\b${num}\\s+cuartos?\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
-    (_m, n, u) => `${roundQuantity(Number(n) * 0.25)} ${u}`
-  );
-
-  // tres cuartos de unit -> 0.75 unit (when the number was not normalized yet)
-  text = text.replace(
-    new RegExp(`\\btres\\s+cuartos?\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
-    (_m, u) => `0.75 ${u}`
-  );
-
-  // un/medio cuarto de unit -> 0.25 unit
-  text = text.replace(
-    new RegExp(`\\b(?:un|una|medio|media)\\s+cuarto\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
-    (_m, u) => `0.25 ${u}`
-  );
-
-  // unit y medio/media (without an explicit number) -> 1.5 unit
-  text = text.replace(
-    new RegExp(`\\b(${unit})\\s+y\\s+(?:medio|media)\\b`, 'gi'),
-    (_m, u) => `1.5 ${u}`
-  );
-
-  // medio/media unit -> 0.5 unit
-  text = text.replace(
-    new RegExp(`\\b(?:medio|media)\\s+(${unit})\\b`, 'gi'),
-    (_m, u) => `0.5 ${u}`
-  );
-
-  return text;
-}
+export { normalizeFractionalQuantities };
 
 export function mergeChunkTranscripts(
   chunks: Array<{ text: string; durationSec: number }>
@@ -951,71 +877,22 @@ export function parseVoiceTextToStructuredOperations(
       .replace(/\s+/g, ' ')
       .trim();
 
-    // Protect sizes like "2.25", "500ml", "1.5L" before searching prices/qty
-    const sizeProtected = working.replace(
-      /\b(\d+(?:\.\d+)?)\s*(ml|cc|l|lt|lts|litros?|gr?|kg)\b/gi,
-      '$1$2'
-    );
+    const extracted = extractWeightedSaleFields(working, {
+      allowPriceMatch: !hasAmbiguous,
+      envaseRatios: config.envaseRatios,
+    });
+    const quantity = extracted.quantity;
+    const unitPrice = extracted.unitPrice;
+    let prodText = extracted.productBody;
 
-    let quantity = 1;
-    let body = sizeProtected;
-    const qtyPackMatch = sizeProtected.match(
-      /^(\d+(?:\.\d+)?)\s+(pack|six|caj[oó]n(?:es)?|docenas?)\s+(?:de\s+)?(.+)$/i
-    );
-    const qtyUnitMatch = sizeProtected.match(
-      new RegExp(`^(\\d+(?:\\.\\d+)?)\\s*(${MEASURE_UNIT})\\s+(?:de\\s+)?(.+)$`, 'i')
-    );
-    const qtySimpleMatch = sizeProtected.match(/^(\d+(?:\.\d+)?)\s+(.+)$/);
-
-    if (qtyPackMatch) {
-      const baseQty = Math.max(0.001, Number(qtyPackMatch[1]));
-      const unitWord = qtyPackMatch[2].toLowerCase();
-      const ratioKey = unitWord.startsWith('pack') || unitWord === 'six'
-        ? 'pack'
-        : unitWord.startsWith('doc')
-        ? 'docena'
-        : 'cajon';
-      const unitsPerPack = config.envaseRatios[ratioKey] || 1;
-      quantity = roundQuantity(baseQty);
-      body = `${qtyPackMatch[2]} de ${qtyPackMatch[3]} (x${unitsPerPack} u.)`;
-    } else if (qtyUnitMatch) {
-      const candidateQty = Number(qtyUnitMatch[1]);
-      if (candidateQty > 0 && candidateQty <= 10_000) {
-        quantity = roundQuantity(candidateQty);
-        body = qtyUnitMatch[3];
-      }
-    } else if (qtySimpleMatch) {
-      const candidateQty = Number(qtySimpleMatch[1]);
-      if (candidateQty > 0 && candidateQty <= 200) {
-        quantity = roundQuantity(candidateQty);
-        body = qtySimpleMatch[2];
-      }
-    }
-
-    // Find price (not confusing 2.25 bottle size unless it's >= 10)
-    const priceMatch =
-      body.match(/(?:\ba\b|\bpor\b|\$)\s*(\d+(?:\.\d+)?)\b/i) ||
-      body.match(/\s(\d{2,7})\s*(?:pesos|ars|cada\s+un[ao]|c\/u|en\s+total|total)?\s*(?:efectivo|mercado\s*pago|mp|qr|transferencia|tarjeta|fiado)?$/i);
-
-    let unitPrice = 0;
-    let prodText = body;
-    if (!hasAmbiguous && priceMatch?.[1]) {
-      const parsedVal = Number(priceMatch[1]);
-      if (!Number.isNaN(parsedVal) && parsedVal >= 10) {
-        const isTotal = /\b(en\s+total|por\s+todo|total)\b/i.test(body);
-        unitPrice =
-          isTotal && quantity > 1
-            ? Math.round((parsedVal / quantity) * 100) / 100
-            : parsedVal;
-        prodText = body.replace(priceMatch[0], ' ');
-      }
-    }
-
-    // If product has "de 2.25" or similar bottle size remaining cleanly keep it
     prodText = prodText
-      .replace(/\b(?:en\s+)?(?:efectivo|mercado\s*pago|mp|qr|transferencia|tarjeta|debito|credito|fiado)\b/gi, '')
-      .replace(/\b(?:cada\s+un[ao]|c\/u|pesos|ars)\b/gi, '')
-      .replace(/^\s*(?:un|una|unos|unas|de)\s+/i, '')
+      .replace(
+        /\b(?:en\s+|por\s+|con\s+)?(?:efectivo|mercado\s*pago|mp|qr|transferencia|tarjeta|debito|débito|credito|crédito|fiado|fiao)\b/gi,
+        ''
+      )
+      .replace(/\b(?:cada\s+un[ao]|c\/u|cu|pesos|ars|en\s+total|por\s+todo|total|sale|salen|cuesta|cuestan|vale|valen|son|fueron)\b/gi, '')
+      .replace(/^\s*(?:un|una|unos|unas|de|del|a|por|en|con)\s+/i, '')
+      .replace(/\s+(?:a|por|en|con|de)$/i, '')
       .replace(/\s+/g, ' ')
       .trim();
 

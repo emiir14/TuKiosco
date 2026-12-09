@@ -3,12 +3,21 @@ import { ArrowRight, KeyRound, Loader2 } from 'lucide-react';
 import { Button } from './ui/Button';
 import { Modal } from './ui/Modal';
 import { AlertBanner, FieldLabel, Input } from './ui/Surface';
-import type { AuthSession } from '../types';
+import {
+  BILLING_CYCLES,
+  calculatePlanPricing,
+  formatPlanPriceArs,
+  PLAN_CATALOG,
+} from '../lib/plans';
+import { BankTransferCard } from './BankTransferCard';
+import type { AuthSession, BillingCycle, PlanTier } from '../types';
 
 interface AuthModalProps {
   open: boolean;
   initialMode: 'register' | 'login';
   initialReferralCode?: string;
+  initialPlanTier?: PlanTier;
+  initialBillingCycle?: BillingCycle;
   onClose: () => void;
   onSuccess: (session: AuthSession) => void;
   onStartDemo: () => void;
@@ -19,6 +28,8 @@ export function AuthModal({
   open,
   initialMode,
   initialReferralCode,
+  initialPlanTier,
+  initialBillingCycle,
   onClose,
   onSuccess,
   onStartDemo,
@@ -29,6 +40,10 @@ export function AuthModal({
   const [ownerName, setOwnerName] = useState('');
   const [whatsappPhone, setWhatsappPhone] = useState('');
   const [referralCode, setReferralCode] = useState(initialReferralCode || '');
+  const [planTier, setPlanTier] = useState<PlanTier>(initialPlanTier || 'base');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>(
+    initialBillingCycle || 'monthly'
+  );
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(true);
@@ -39,9 +54,11 @@ export function AuthModal({
     if (open) {
       setMode(initialMode);
       if (initialReferralCode) setReferralCode(initialReferralCode);
+      setPlanTier(initialPlanTier || 'base');
+      setBillingCycle(initialBillingCycle || 'monthly');
       setError(null);
     }
-  }, [open, initialMode, initialReferralCode]);
+  }, [open, initialMode, initialReferralCode, initialPlanTier, initialBillingCycle]);
 
   async function submitCredentials(identifier: string, pass: string) {
     setError(null);
@@ -53,7 +70,10 @@ export function AuthModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: identifier, password: pass }),
       });
-      const data = await res.json().catch(() => null);
+      const data = (await res.json().catch(() => null)) as
+        | (AuthSession & { error?: string })
+        | { error?: string }
+        | null;
       if (!res.ok) {
         setError(data?.error || 'Usuario o contraseña incorrectos.');
         return;
@@ -91,11 +111,16 @@ export function AuthModal({
           ownerName,
           whatsappPhone,
           referralCode: referralCode.trim() || undefined,
+          planTier,
+          billingCycle,
           email,
           password,
         }),
       });
-      const data = await res.json().catch(() => null);
+      const data = (await res.json().catch(() => null)) as
+        | (AuthSession & { error?: string })
+        | { error?: string }
+        | null;
       if (!res.ok) {
         setError(data?.error || 'No se pudo completar el registro.');
         return;
@@ -129,7 +154,7 @@ export function AuthModal({
       title={mode === 'register' ? 'Creá la cuenta de tu kiosco' : 'Ingresá a tu kiosco'}
       titleId="auth-modal-title"
       closeLabel="Cerrar acceso"
-      size="sm"
+      size={mode === 'register' ? 'md' : 'sm'}
       footer={
         <div className="flex w-full flex-col gap-2.5">
           <Button
@@ -260,6 +285,92 @@ export function AuthModal({
                   placeholder="+54 9 11 ..."
                   value={whatsappPhone}
                   onChange={(e) => setWhatsappPhone(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <FieldLabel htmlFor="auth-plan-selector">Elegí tu plan y período</FieldLabel>
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  Hasta 25% OFF anual
+                </span>
+              </div>
+
+              <div className="mt-1.5 grid grid-cols-3 gap-1.5 rounded-lg bg-muted p-1">
+                {BILLING_CYCLES.map((cycle) => {
+                  const active = billingCycle === cycle.id;
+                  return (
+                    <button
+                      key={cycle.id}
+                      type="button"
+                      onClick={() => setBillingCycle(cycle.id)}
+                      className={`rounded-md px-2 py-1.5 text-center transition-colors ${
+                        active
+                          ? 'bg-card text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span className="block text-[11px] font-semibold leading-tight">
+                        {cycle.id === 'monthly'
+                          ? 'Mensual'
+                          : cycle.id === 'semiannual'
+                          ? '6 meses'
+                          : '12 meses'}
+                      </span>
+                      {cycle.discountPercent > 0 && (
+                        <span className="block text-[10px] font-bold text-primary">
+                          -{cycle.discountPercent}% OFF
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div id="auth-plan-selector" className="mt-2 grid grid-cols-3 gap-2">
+                {PLAN_CATALOG.map((plan) => {
+                  const selected = planTier === plan.id;
+                  const pricing = calculatePlanPricing(plan.priceArs, billingCycle);
+                  return (
+                    <button
+                      key={plan.id}
+                      type="button"
+                      onClick={() => setPlanTier(plan.id)}
+                      className={`rounded-lg border p-2.5 text-left transition-colors ${
+                        selected
+                          ? 'border-primary bg-primary/10 text-foreground'
+                          : 'border-border bg-card text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold text-foreground">{plan.shortName}</p>
+                      <p className="font-mono-num mt-0.5 text-[0.72rem] font-bold text-primary">
+                        {formatPlanPriceArs(pricing.effectiveMonthlyArs)}/mes
+                      </p>
+                      {pricing.months > 1 ? (
+                        <p className="font-mono-num mt-0.5 text-[0.625rem] font-medium text-foreground">
+                          Total {formatPlanPriceArs(pricing.totalArs)}
+                        </p>
+                      ) : (
+                        <p className="mt-0.5 text-[0.625rem] leading-tight text-muted-foreground">
+                          {plan.id === 'base'
+                            ? 'Todo el mostrador'
+                            : plan.id === 'asistente'
+                            ? '+ Bot con tus datos'
+                            : '+ Stock automático'}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-3">
+                <BankTransferCard
+                  compact
+                  planTier={planTier}
+                  billingCycle={billingCycle}
+                  kioscoName={kioscoName}
                 />
               </div>
             </div>

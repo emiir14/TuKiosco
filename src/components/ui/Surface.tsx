@@ -1,4 +1,5 @@
 import type {
+  HTMLAttributes,
   InputHTMLAttributes,
   ReactNode,
   SelectHTMLAttributes,
@@ -11,18 +12,23 @@ export function Card({
   className = '',
   muted = false,
   gradient = false,
+  ...rest
 }: {
   children: ReactNode;
   className?: string;
   muted?: boolean;
   gradient?: boolean;
-}) {
+} & HTMLAttributes<HTMLElement>) {
   const surfaceClass = muted
     ? UI_TOKENS.surfaceMuted
     : gradient
     ? UI_TOKENS.surfaceCardGradient
     : UI_TOKENS.surface;
-  return <section className={`${surfaceClass} ${className}`}>{children}</section>;
+  return (
+    <section {...rest} className={`${surfaceClass} ${className}`}>
+      {children}
+    </section>
+  );
 }
 
 export function Badge({

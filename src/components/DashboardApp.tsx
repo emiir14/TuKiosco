@@ -10,6 +10,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Bell,
   BookOpen,
+  Bot,
   Calculator,
   CheckCircle2,
   ChevronRight,
@@ -19,6 +20,7 @@ import {
   FileSpreadsheet,
   Gift,
   Headphones,
+  Layers,
   LayoutDashboard,
   LogOut,
   Mail,
@@ -27,6 +29,7 @@ import {
   Mic,
   MicOff,
   Package,
+  PackageCheck,
   PanelLeft,
   PauseCircle,
   PlayCircle,
@@ -102,11 +105,38 @@ import {
   type CounterPaymentMethod,
 } from '../lib/counterMode';
 import type { ThemeId } from '../lib/themes';
+import {
+  calculatePlanPricing,
+  formatPlanPriceArs,
+  getBillingCycleOption,
+  getPlanDefinition,
+  hasPlanCapability,
+  normalizeBillingCycle,
+} from '../lib/plans';
+import {
+  detectNewNotifications,
+  getBrowserAlertsEnabled,
+  getBrowserNotificationPermission,
+  getNotificationSoundEnabled,
+  initNotificationAudioUnlock,
+  playNotificationChime,
+  requestBrowserNotificationPermission,
+  setBrowserAlertsEnabled as persistBrowserAlertsEnabled,
+  setNotificationSoundEnabled,
+  showNativeBrowserNotification,
+  type BrowserNotificationPermissionState,
+} from '../lib/notificationAlerts';
+import { BankTransferCard } from './BankTransferCard';
+import { BotAssistantPanel } from './BotAssistantPanel';
 import { ChangeCalculatorModal } from './ChangeCalculatorModal';
 import { CounterModePanel } from './CounterModePanel';
+import { FloatingBotWidget } from './FloatingBotWidget';
 import { NotificationBellPopover, NotificationsPage } from './NotificationsCenter';
+import { NotificationToasts } from './NotificationToasts';
+import { PlansModule } from './PlansModule';
 import { SalesCharts } from './SalesCharts';
 import { SalesTablesView } from './SalesTablesView';
+import { StockModulePanel } from './StockModulePanel';
 import { SummaryConfigurator } from './SummaryConfigurator';
 import { UsersPanel } from './UsersPanel';
 import {
@@ -134,10 +164,13 @@ import { ThemeToggle } from './ui/ThemeToggle';
 import type {
   AppNotification,
   AuthSession,
+  BillingCycle,
   KioscoVoiceConfig,
   PaymentMethod,
+  PlanTier,
   ProductCategory,
   SaleItem,
+  StockDeductionSummary,
   StructuredVoiceOperation,
   TenantInfo,
   TenantProfile,
@@ -149,10 +182,13 @@ export type DashboardTab =
   | 'overview'
   | 'sales'
   | 'counter'
+  | 'stock'
+  | 'assistant'
   | 'notifications'
   | 'users'
   | 'arca'
   | 'referrals'
+  | 'plans'
   | 'subscription'
   | 'settings';
 
@@ -196,13 +232,27 @@ export function DashboardApp({
   const [loadingSales, setLoadingSales] = useState(true);
   const [profiles, setProfiles] = useState<TenantProfile[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [toastNotifications, setToastNotifications] = useState<AppNotification[]>([]);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getNotificationSoundEnabled());
+  const [browserAlertsEnabled, setBrowserAlertsEnabled] = useState<boolean>(() =>
+    getBrowserAlertsEnabled()
+  );
+  const [browserPermission, setBrowserPermission] =
+    useState<BrowserNotificationPermissionState>(() => getBrowserNotificationPermission());
   const [syncActive, setSyncActive] = useState(false);
   const [salesHistoryLoading, setSalesHistoryLoading] = useState(false);
   const [salesHistoryComplete, setSalesHistoryComplete] = useState(false);
+  const [stockRefreshSignal, setStockRefreshSignal] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const syncVersionRef = useRef<string>('');
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const notifHydratedRef = useRef(false);
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const browserAlertsEnabledRef = useRef(browserAlertsEnabled);
+  browserAlertsEnabledRef.current = browserAlertsEnabled;
 
   const isPaused = isTenantSubscriptionPaused(session.tenant);
 
@@ -248,10 +298,70 @@ export function DashboardApp({
 
   // Enforce strict Owner-only lock if active role switches to operador
   useEffect(() => {
-    if (session.profile.role !== 'owner' && activeTab === 'users') {
+    if (
+      session.profile.role !== 'owner' &&
+      (activeTab === 'users' || activeTab === 'arca' || activeTab === 'referrals')
+    ) {
       setActiveTab('overview');
     }
   }, [session.profile.role, activeTab]);
+
+  // Prime Web Audio unlock on first interaction, track permission changes & SW click routing safely
+  useEffect(() => {
+    const cleanupAudio = initNotificationAudioUnlock();
+    const syncPermission = () => setBrowserPermission(getBrowserNotificationPermission());
+    syncPermission();
+    window.addEventListener('focus', syncPermission);
+
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; targetTab?: string } | null;
+      if (data?.type !== 'TUKIOSCO_OPEN_NOTIF_TAB' || !data.targetTab) return;
+      const requested = data.targetTab as DashboardTab;
+      const validTabs: DashboardTab[] = [
+        'overview',
+        'sales',
+        'counter',
+        'stock',
+        'assistant',
+        'notifications',
+        'users',
+        'arca',
+        'referrals',
+        'plans',
+        'subscription',
+        'settings',
+      ];
+      if (!validTabs.includes(requested)) return;
+      if (
+        sessionRef.current.profile.role !== 'owner' &&
+        (requested === 'users' ||
+          requested === 'arca' ||
+          requested === 'referrals' ||
+          requested === 'plans' ||
+          requested === 'subscription')
+      ) {
+        setActiveTab('notifications');
+        return;
+      }
+      setActiveTab(requested);
+    };
+
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+    sw?.addEventListener?.('message', onSwMessage);
+
+    return () => {
+      cleanupAudio();
+      window.removeEventListener('focus', syncPermission);
+      sw?.removeEventListener?.('message', onSwMessage);
+    };
+  }, []);
+
+  // Reset seen notification baseline when switching tenant accounts
+  useEffect(() => {
+    seenNotificationIdsRef.current.clear();
+    notifHydratedRef.current = false;
+    setToastNotifications([]);
+  }, [session.tenant.id]);
 
   // Close mobile administration drawer with Escape and lock background scroll
   useEffect(() => {
@@ -292,7 +402,7 @@ export function DashboardApp({
     message: string;
   } | null>(null);
 
-  // Push-to-Talk Mic Recorder + Live RMS Meter state (3-min hard cap, NO VAD)
+  // 1-Click Mic Recorder + Live RMS Meter state (3-min hard cap, NO VAD)
   const [isOpeningMic, setIsOpeningMic] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -300,7 +410,6 @@ export function DashboardApp({
   const [lowLevelWarning, setLowLevelWarning] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const pointerDownAtRef = useRef<number>(0);
   const isOpeningMicRef = useRef<boolean>(false);
   const pendingStopOnStartRef = useRef<boolean>(false);
   const recordingStartedAtRef = useRef<number>(0);
@@ -424,27 +533,36 @@ export function DashboardApp({
         ]);
 
         if (!cancelled && salesRes.ok) {
-          const data = await salesRes.json();
+          const data = (await salesRes.json()) as { items?: SaleItem[] };
           setSales(data.items || []);
           setSyncActive(true);
         }
         if (!cancelled && profilesRes.ok) {
-          const data = await profilesRes.json();
+          const data = (await profilesRes.json()) as { profiles?: TenantProfile[] };
           setProfiles(data.profiles || []);
         }
         if (!cancelled && notifRes.ok) {
-          const data = await notifRes.json();
-          setNotifications(data.notifications || []);
+          const data = (await notifRes.json()) as {
+            notifications?: AppNotification[];
+          };
+          applyIncomingNotifications(data.notifications || [], true);
         }
         if (!cancelled && supRes.ok) {
-          const data = await supRes.json();
+          const data = (await supRes.json()) as {
+            whatsappDigits?: string;
+            supportEmail?: string;
+          };
           setSupportConfig({
             whatsappDigits: data.whatsappDigits || '',
             supportEmail: data.supportEmail || 'emirderespaldo@gmail.com',
           });
         }
         if (!cancelled && voiceRes.ok) {
-          const vData = await voiceRes.json();
+          const vData = (await voiceRes.json()) as {
+            config?: KioscoVoiceConfig;
+            usage?: VoiceUsageSummary;
+            groqConfigured?: boolean;
+          };
           if (vData.config) setVoiceConfig(vData.config);
           if (vData.usage) setVoiceUsage(vData.usage);
           setGroqConfigured(Boolean(vData.groqConfigured));
@@ -529,7 +647,7 @@ export function DashboardApp({
           });
         }
         if (Array.isArray(data.notifications)) {
-          setNotifications(data.notifications);
+          applyIncomingNotifications(data.notifications, false);
         }
         if (data.tenant) {
           const prevTenant = sessionRef.current.tenant;
@@ -771,14 +889,104 @@ export function DashboardApp({
     [sales]
   );
 
+  function dismissToastNotification(id: string) {
+    setToastNotifications((prev) => prev.filter((t) => t.id !== id));
+  }
+
+  function enqueuePopupAlert(items: AppNotification[]) {
+    if (items.length === 0) return;
+    setToastNotifications((prev) => {
+      const existingIds = new Set(prev.map((t) => t.id));
+      const additions = items.filter((item) => !existingIds.has(item.id));
+      return [...additions, ...prev].slice(0, 5);
+    });
+    for (const item of items) {
+      window.setTimeout(() => {
+        dismissToastNotification(item.id);
+      }, 6500);
+    }
+
+    const latest = items[0];
+    if (soundEnabledRef.current) {
+      void playNotificationChime(latest.category);
+    }
+    if (
+      browserAlertsEnabledRef.current &&
+      getBrowserNotificationPermission() === 'granted' &&
+      (typeof document === 'undefined' || document.visibilityState === 'hidden' || items[0].id.startsWith('test-'))
+    ) {
+      void showNativeBrowserNotification(latest);
+    }
+  }
+
+  function applyIncomingNotifications(incoming: AppNotification[], isInitialLoad: boolean) {
+    setNotifications(incoming);
+    if (isInitialLoad || !notifHydratedRef.current) {
+      detectNewNotifications(incoming, seenNotificationIdsRef.current, false);
+      notifHydratedRef.current = true;
+      return;
+    }
+    const freshUnread = detectNewNotifications(incoming, seenNotificationIdsRef.current, true);
+    if (freshUnread.length > 0) {
+      enqueuePopupAlert(freshUnread);
+    }
+  }
+
+  function handleToggleNotificationSound() {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setNotificationSoundEnabled(next);
+    if (next) {
+      void playNotificationChime('sale');
+    }
+  }
+
+  async function handleEnableOrToggleBrowserAlerts() {
+    const currentPerm = getBrowserNotificationPermission();
+    setBrowserPermission(currentPerm);
+    if (currentPerm === 'default') {
+      const result = await requestBrowserNotificationPermission();
+      setBrowserPermission(result);
+      if (result === 'granted') {
+        setBrowserAlertsEnabled(true);
+        setBrowserAlertsEnabledStateSafe(true);
+      }
+      return;
+    }
+    if (currentPerm === 'granted') {
+      const next = !browserAlertsEnabled;
+      setBrowserAlertsEnabledStateSafe(next);
+    }
+  }
+
+  function setBrowserAlertsEnabledStateSafe(next: boolean) {
+    setBrowserAlertsEnabled(next);
+    persistBrowserAlertsEnabled(next);
+  }
+
+  function handleTestNotificationAlert() {
+    const sample: AppNotification = {
+      id: `test-${Date.now()}`,
+      tenantId: session.tenant.id,
+      category: 'sale',
+      title: 'Alerta de prueba · TuKiosco',
+      body: 'Así vas a recibir cada nueva venta, cobro de fiado o alerta de stock en tu caja.',
+      amountLabel: '$ 3.200',
+      targetTab: 'notifications',
+      read: false,
+      createdAt: new Date().toISOString(),
+    };
+    enqueuePopupAlert([sample]);
+  }
+
   async function refreshNotifications() {
     try {
       const res = await fetch('/api/notifications', {
         headers: { Authorization: `Bearer ${session.token}` },
       });
       if (res.ok) {
-        const data = await res.json();
-        setNotifications(data.notifications || []);
+        const data = (await res.json()) as { notifications?: AppNotification[] };
+        applyIncomingNotifications(data.notifications || [], false);
       }
     } catch {
       // ignore
@@ -901,7 +1109,10 @@ export function DashboardApp({
         },
         body: JSON.stringify({ text: clean }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        error?: string;
+        operations?: StructuredVoiceOperation[];
+      };
       if (!res.ok) {
         setCaptureFeedback({
           type: 'error',
@@ -1029,7 +1240,25 @@ export function DashboardApp({
               }),
             });
 
-            const data = await res.json().catch(() => ({}));
+            const data = (await res.json().catch(() => ({}))) as {
+              error?: string;
+              code?: string;
+              resetAt?: string;
+              rawText?: string;
+              cleanedText?: string;
+              audioSeconds?: number;
+              latencyMs?: number;
+              estimatedCostUsd?: number;
+              model?: string;
+              usage?: VoiceUsageSummary;
+              operations?: StructuredVoiceOperation[];
+              quotaStatus?: {
+                warning90?: boolean;
+                warning70?: boolean;
+                dailyPct?: number;
+                monthlyPct?: number;
+              };
+            };
 
             if (res.status === 401 || res.status === 403) {
               await updateQueueJobState({
@@ -1185,7 +1414,9 @@ export function DashboardApp({
           body: JSON.stringify({ text: mergedClean }),
         });
         if (parseRes.ok) {
-          const parsedData = await parseRes.json();
+          const parsedData = (await parseRes.json()) as {
+            operations?: StructuredVoiceOperation[];
+          };
           if (Array.isArray(parsedData.operations)) {
             lastOps = parsedData.operations;
           }
@@ -1434,7 +1665,11 @@ export function DashboardApp({
           correctedByUser: pendingCorrectedByUser,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        error?: string;
+        items?: SaleItem[];
+        stockUpdates?: StockDeductionSummary[];
+      };
       if (!res.ok) {
         setCaptureFeedback({
           type: 'error',
@@ -1475,22 +1710,31 @@ export function DashboardApp({
       }
 
       refreshNotifications();
+      setStockRefreshSignal((n) => n + 1);
       // Refresh voice metrics
       fetch('/api/tenant/voice-settings', {
         headers: { Authorization: `Bearer ${session.token}` },
       })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => (r.ok ? (r.json() as Promise<{ usage?: VoiceUsageSummary }>) : null))
         .then((v) => {
           if (v?.usage) setVoiceUsage(v.usage);
         })
         .catch(() => {});
 
+      const stockUpdates = (data.stockUpdates || []) as StockDeductionSummary[];
+      const stockSuffix =
+        stockUpdates.length > 0
+          ? ` · Stock actualizado: ${stockUpdates
+              .map((u) => `${u.stockItemName} (${u.newQuantity} ${u.unit})`)
+              .join(', ')}`
+          : '';
+
       setCaptureFeedback({
         type: 'success',
         message:
-          created.length === 1
+          (created.length === 1
             ? `Confirmado y anotado: ${created[0].quantity}x ${created[0].productName}.`
-            : `Confirmadas y anotadas ${created.length} operaciones.`,
+            : `Confirmadas y anotadas ${created.length} operaciones.`) + stockSuffix,
       });
     } catch {
       setCaptureFeedback({
@@ -1515,6 +1759,7 @@ export function DashboardApp({
         setSales((prev) => prev.filter((s) => s.id !== row.id));
       }
     }
+    setStockRefreshSignal((n) => n + 1);
     setCaptureFeedback({
       type: 'success',
       message: 'Deshiciste la última confirmación sin problema.',
@@ -1531,7 +1776,10 @@ export function DashboardApp({
       body: JSON.stringify(patch),
     });
     if (res.ok) {
-      const data = await res.json();
+      const data = (await res.json()) as {
+        config?: KioscoVoiceConfig;
+        usage?: VoiceUsageSummary;
+      };
       if (data.config) setVoiceConfig(data.config);
       if (data.usage) setVoiceUsage(data.usage);
     }
@@ -1551,7 +1799,10 @@ export function DashboardApp({
         targetDisplayName: renameCustomerInput.trim(),
       }),
     });
-    const data = await res.json();
+    const data = (await res.json()) as {
+      items?: SaleItem[];
+      updatedCount?: number;
+    };
     if (res.ok) {
       if (Array.isArray(data.items)) setSales(data.items);
       setCustomerPrivacyResult(
@@ -1574,7 +1825,11 @@ export function DashboardApp({
         deleteAfterExport,
       }),
     });
-    const data = await res.json();
+    const data = (await res.json()) as {
+      exported?: unknown[];
+      items?: SaleItem[];
+      deletedCount?: number;
+    };
     if (res.ok) {
       const blob = new Blob([JSON.stringify(data.exported || [], null, 2)], {
         type: 'application/json',
@@ -1635,12 +1890,14 @@ export function DashboardApp({
       },
       body: JSON.stringify(editDraft),
     });
-    const data = await res.json();
-    if (!res.ok) {
+    const data = (await res.json()) as { item?: SaleItem; error?: string };
+    if (!res.ok || !data.item) {
       setEditError(data.error || 'No se pudo actualizar.');
       return;
     }
-    setSales((prev) => prev.map((row) => (row.id === data.item.id ? data.item : row)));
+    const updatedItem = data.item;
+    setSales((prev) => prev.map((row) => (row.id === updatedItem.id ? updatedItem : row)));
+    setStockRefreshSignal((n) => n + 1);
     setEditingSale(null);
     setEditDraft(null);
   }
@@ -1653,6 +1910,7 @@ export function DashboardApp({
     });
     if (res.ok) {
       setSales((prev) => prev.filter((row) => row.id !== item.id));
+      setStockRefreshSignal((n) => n + 1);
     }
   }
 
@@ -1665,7 +1923,7 @@ export function DashboardApp({
         headers: { Authorization: `Bearer ${session.token}` },
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as { items?: SaleItem[] };
         if (Array.isArray(data.items)) {
           setSales(data.items);
           setSalesHistoryComplete(true);
@@ -1695,7 +1953,7 @@ export function DashboardApp({
           body: JSON.stringify({ paidMethod }),
         });
         if (res.ok) {
-          const data = await res.json();
+          const data = (await res.json()) as { item?: SaleItem };
           if (data.item) settledItems.push(data.item);
         }
       }
@@ -1727,10 +1985,11 @@ export function DashboardApp({
         },
       });
       if (res.ok) {
-        const data = await res.json();
+        const data = (await res.json()) as { item?: SaleItem };
         if (data.item) {
+          const updatedItem = data.item;
           setSales((prev) =>
-            prev.map((row) => (row.id === data.item.id ? data.item : row))
+            prev.map((row) => (row.id === updatedItem.id ? updatedItem : row))
           );
           refreshNotifications();
           setCaptureFeedback({
@@ -1756,7 +2015,10 @@ export function DashboardApp({
         },
         body: JSON.stringify({ status: 'active' }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        error?: string;
+        tenant?: TenantInfo;
+      };
       if (!res.ok) {
         setSubFeedback({
           type: 'error',
@@ -1784,6 +2046,31 @@ export function DashboardApp({
     }
   }
 
+  async function handleChangePlan(nextTier: PlanTier, nextCycle: BillingCycle = 'monthly') {
+    const res = await fetch('/api/tenants/plan', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.token}`,
+      },
+      body: JSON.stringify({ planTier: nextTier, billingCycle: nextCycle }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      tenant?: TenantInfo;
+    };
+    if (!res.ok) {
+      throw new Error(data.error || 'No se pudo actualizar el plan.');
+    }
+    if (data.tenant) {
+      onSessionChange({
+        ...session,
+        tenant: data.tenant,
+      });
+      setStockRefreshSignal((n) => n + 1);
+    }
+  }
+
   async function handleFullBackupExport() {
     setExportingBackup(true);
     setSubFeedback(null);
@@ -1795,7 +2082,11 @@ export function DashboardApp({
         }).catch(() => null),
       ]);
       if (res && res.ok) {
-        const payload = await res.json();
+        const payload = (await res.json()) as {
+          tenant?: TenantInfo;
+          sales?: SaleItem[];
+          profiles?: TenantProfile[];
+        };
         exportFullBackupToExcel({
           tenant: payload.tenant || session.tenant,
           sales: payload.sales || sales,
@@ -1842,7 +2133,10 @@ export function DashboardApp({
           message: supportMessage,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        error?: string;
+        supportEmail?: string;
+      };
       if (!res.ok) {
         setSupportFeedback({
           type: 'error',
@@ -1876,6 +2170,7 @@ export function DashboardApp({
     pageTitle: string;
     badgeCount?: number;
     badgeText?: string;
+    iconTone: string;
     icon: typeof LayoutDashboard;
   }> = [
     {
@@ -1884,6 +2179,7 @@ export function DashboardApp({
       label: 'Resumen',
       shortLabel: 'Resumen',
       pageTitle: 'Resumen de caja',
+      iconTone: 'sidebar-icon-tone-1',
       icon: LayoutDashboard,
     },
     {
@@ -1892,6 +2188,7 @@ export function DashboardApp({
       label: 'Ventas y Excel',
       shortLabel: 'Ventas',
       pageTitle: 'Planilla de ventas',
+      iconTone: 'sidebar-icon-tone-3',
       icon: FileSpreadsheet,
     },
     {
@@ -1900,7 +2197,28 @@ export function DashboardApp({
       label: 'Modo Mostrador',
       shortLabel: 'Mostrador',
       pageTitle: 'Modo Mostrador',
+      iconTone: 'sidebar-icon-tone-4',
       icon: Zap,
+    },
+    {
+      id: 'stock',
+      group: 'operacion',
+      label: 'Stock',
+      shortLabel: 'Stock',
+      pageTitle: 'Stock conectado',
+      badgeText: hasPlanCapability(session.tenant.planTier, 'stock_sync') ? undefined : 'Stock',
+      iconTone: 'sidebar-icon-tone-3',
+      icon: PackageCheck,
+    },
+    {
+      id: 'assistant',
+      group: 'operacion',
+      label: 'Bot Asistente',
+      shortLabel: 'Bot',
+      pageTitle: 'Bot Asistente',
+      badgeText: hasPlanCapability(session.tenant.planTier, 'bot_chat') ? undefined : 'Bot',
+      iconTone: 'sidebar-icon-tone-2',
+      icon: Bot,
     },
     {
       id: 'notifications',
@@ -1909,6 +2227,7 @@ export function DashboardApp({
       shortLabel: 'Alertas',
       pageTitle: 'Notificaciones',
       badgeCount: unreadNotifCount,
+      iconTone: 'sidebar-icon-tone-1',
       icon: Bell,
     },
     ...(isOwner
@@ -1919,27 +2238,40 @@ export function DashboardApp({
             label: 'Usuarios',
             shortLabel: 'Usuarios',
             pageTitle: 'Usuarios y WhatsApp',
+            iconTone: 'sidebar-icon-tone-2',
             icon: Users,
+          },
+          {
+            id: 'arca' as const,
+            group: 'administracion' as const,
+            label: 'Facturación ARCA',
+            shortLabel: 'ARCA',
+            pageTitle: 'Facturación ARCA · Próximamente',
+            badgeText: 'Pronto',
+            iconTone: 'sidebar-icon-tone-4',
+            icon: Receipt,
+          },
+          {
+            id: 'referrals' as const,
+            group: 'administracion' as const,
+            label: 'Referidos',
+            shortLabel: 'Referidos',
+            pageTitle: 'Referidos · Próximamente',
+            badgeText: 'Pronto',
+            iconTone: 'sidebar-icon-tone-1',
+            icon: Gift,
           },
         ]
       : []),
     {
-      id: 'arca',
+      id: 'plans',
       group: 'administracion',
-      label: 'Facturación ARCA',
-      shortLabel: 'ARCA',
-      pageTitle: 'Facturación ARCA · Próximamente',
-      badgeText: 'Pronto',
-      icon: Receipt,
-    },
-    {
-      id: 'referrals',
-      group: 'administracion',
-      label: 'Referidos',
-      shortLabel: 'Referidos',
-      pageTitle: 'Referidos · Próximamente',
-      badgeText: 'Pronto',
-      icon: Gift,
+      label: 'Planes y Tiers',
+      shortLabel: 'Planes',
+      pageTitle: 'Planes y Tiers',
+      badgeText: getPlanDefinition(session.tenant.planTier).shortName,
+      iconTone: 'sidebar-icon-tone-5',
+      icon: Layers,
     },
     {
       id: 'subscription',
@@ -1947,6 +2279,7 @@ export function DashboardApp({
       label: 'Suscripción y Respaldo',
       shortLabel: 'Plan',
       pageTitle: 'Suscripción y Respaldo',
+      iconTone: 'sidebar-icon-tone-2',
       icon: CreditCard,
     },
     {
@@ -1955,6 +2288,7 @@ export function DashboardApp({
       label: 'Configuración',
       shortLabel: 'Config',
       pageTitle: 'Configuración',
+      iconTone: 'sidebar-icon-tone-5',
       icon: SlidersHorizontal,
     },
   ];
@@ -1962,6 +2296,17 @@ export function DashboardApp({
   const currentTabMeta = navItems.find((n) => n.id === activeTab) || navItems[0];
   const operacionItems = navItems.filter((n) => n.group === 'operacion');
   const adminItems = navItems.filter((n) => n.group === 'administracion');
+  const mobileBottomOperacionItems = operacionItems.filter(
+    (n) =>
+      n.id === 'overview' ||
+      n.id === 'sales' ||
+      n.id === 'counter' ||
+      n.id === 'notifications'
+  );
+  const mobileDrawerItems = [
+    ...operacionItems.filter((n) => n.id === 'stock' || n.id === 'assistant'),
+    ...adminItems,
+  ];
 
   const kpiStaggerProps = (idx: number) =>
     prefersReducedMotion
@@ -2031,37 +2376,37 @@ export function DashboardApp({
 
   return (
     <div className="flex min-h-screen bg-sidebar text-sidebar-foreground">
-      {/* Kiranism Collapsible Sidebar */}
+      {/* Kiranism Collapsible Full-Viewport Sidebar */}
       <aside
-        className={`hidden shrink-0 flex-col justify-between border-r border-sidebar-border bg-sidebar transition-[width] duration-200 lg:flex ${
+        className={`hidden shrink-0 flex-col justify-between border-r border-sidebar-border bg-sidebar transition-[width] duration-200 lg:sticky lg:top-0 lg:flex lg:h-dvh lg:self-start ${
           sidebarCollapsed ? 'w-16' : 'w-64'
         }`}
       >
-        <div>
-          <div className="flex h-14 items-center gap-3 border-b border-sidebar-border px-3.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-              <Store className="h-4 w-4" />
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-sidebar-border px-3">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
+              <Store className="h-3.5 w-3.5" />
             </div>
             {!sidebarCollapsed && (
               <div className="min-w-0">
                 <span className="block truncate text-sm font-bold tracking-tight text-sidebar-foreground">
                   TuKiosco
                 </span>
-                <p className="truncate text-[0.6875rem] text-muted-foreground">
+                <p className="truncate text-[0.65rem] font-semibold leading-tight text-muted-foreground">
                   {session.tenant.name}
                 </p>
               </div>
             )}
           </div>
 
-          <nav aria-label="Menú del tablero" className="space-y-5 p-2.5">
+          <nav aria-label="Menú del tablero" className="flex-1 space-y-2.5 overflow-y-auto p-2">
             <div>
               {!sidebarCollapsed && (
-                <p className="mb-1.5 px-2.5 text-[0.6875rem] font-medium text-muted-foreground">
+                <p className="mb-1 px-2 text-[0.65rem] font-semibold text-muted-foreground">
                   Operación diaria
                 </p>
               )}
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 {operacionItems.map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;
@@ -2071,16 +2416,16 @@ export function DashboardApp({
                       type="button"
                       title={item.label}
                       onClick={() => setActiveTab(item.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition-colors ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[0.8125rem] transition-all ${
                         active
-                          ? 'bg-sidebar-accent text-sidebar-accent-foreground shadow-2xs'
-                          : 'text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground'
+                          ? 'sidebar-nav-item-active font-bold'
+                          : 'sidebar-nav-item-idle border-transparent font-semibold text-sidebar-foreground/85 hover:text-sidebar-foreground'
                       }`}
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
                         <Icon
                           className={`h-4 w-4 shrink-0 ${
-                            active ? 'text-primary' : 'text-muted-foreground'
+                            active ? 'text-primary' : item.iconTone
                           }`}
                         />
                         {!sidebarCollapsed && (
@@ -2094,6 +2439,11 @@ export function DashboardApp({
                             {item.badgeCount > 9 ? '9+' : item.badgeCount}
                           </span>
                         )}
+                      {!sidebarCollapsed && !item.badgeCount && item.badgeText && (
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.625rem] font-bold text-muted-foreground">
+                          {item.badgeText}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -2102,11 +2452,11 @@ export function DashboardApp({
 
             <div>
               {!sidebarCollapsed && (
-                <p className="mb-1.5 px-2.5 text-[0.6875rem] font-medium text-muted-foreground">
+                <p className="mb-1 px-2 text-[0.65rem] font-semibold text-muted-foreground">
                   Administración
                 </p>
               )}
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 {adminItems.map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;
@@ -2116,16 +2466,16 @@ export function DashboardApp({
                       type="button"
                       title={item.label}
                       onClick={() => setActiveTab(item.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition-colors ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[0.8125rem] transition-all ${
                         active
-                          ? 'bg-sidebar-accent text-sidebar-accent-foreground shadow-2xs'
-                          : 'text-sidebar-foreground/75 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground'
+                          ? 'sidebar-nav-item-active font-bold'
+                          : 'sidebar-nav-item-idle border-transparent font-semibold text-sidebar-foreground/85 hover:text-sidebar-foreground'
                       }`}
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
                         <Icon
                           className={`h-4 w-4 shrink-0 ${
-                            active ? 'text-primary' : 'text-muted-foreground'
+                            active ? 'text-primary' : item.iconTone
                           }`}
                         />
                         {!sidebarCollapsed && (
@@ -2133,7 +2483,7 @@ export function DashboardApp({
                         )}
                       </span>
                       {!sidebarCollapsed && item.badgeText && (
-                        <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-semibold text-amber-700 dark:text-amber-300">
+                        <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-bold text-amber-700 dark:text-amber-300">
                           {item.badgeText}
                         </span>
                       )}
@@ -2145,16 +2495,16 @@ export function DashboardApp({
           </nav>
         </div>
 
-        <div className="space-y-3 border-t border-sidebar-border p-3 text-xs">
+        <div className="shrink-0 space-y-2 border-t border-sidebar-border px-2.5 py-2 text-xs">
           {!sidebarCollapsed && (
             <>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   onClick={() => setShowGuideModal(true)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border bg-card px-2 py-1.5 text-xs font-semibold text-foreground transition-colors hover:bg-accent"
                 >
-                  <BookOpen className="h-3.5 w-3.5 text-primary" />
+                  <BookOpen className="sidebar-icon-tone-2 h-3.5 w-3.5" />
                   <span>Guía</span>
                 </button>
                 <button
@@ -2163,18 +2513,18 @@ export function DashboardApp({
                     setSupportFeedback(null);
                     setShowSupportModal(true);
                   }}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-border bg-card px-2 py-1.5 text-xs font-semibold text-foreground transition-colors hover:bg-accent"
                 >
-                  <Headphones className="h-3.5 w-3.5 text-primary" />
+                  <Headphones className="sidebar-icon-tone-3 h-3.5 w-3.5" />
                   <span>Soporte</span>
                 </button>
               </div>
 
-              <div className="rounded-lg border border-border bg-card/80 p-3">
-                <p className="truncate font-semibold text-foreground">
+              <div className="rounded-md border border-border bg-card/80 px-2.5 py-1.5">
+                <p className="truncate text-xs font-bold text-foreground">
                   {session.profile.fullName}
                 </p>
-                <p className="mt-0.5 text-muted-foreground">
+                <p className="text-[0.6875rem] font-semibold text-muted-foreground">
                   {isOwner ? 'Dueño · Control total' : 'Cajero · Edita máx. 1 hora'}
                 </p>
               </div>
@@ -2187,7 +2537,7 @@ export function DashboardApp({
             }`}
           >
             {!sidebarCollapsed && (
-              <div className="flex items-center gap-2 text-muted-foreground">
+              <div className="flex items-center gap-2 text-[0.6875rem] font-semibold text-muted-foreground">
                 <button
                   type="button"
                   onClick={() => onOpenLegal('terms')}
@@ -2209,7 +2559,7 @@ export function DashboardApp({
               type="button"
               onClick={onLogout}
               title="Salir"
-              className="inline-flex items-center gap-1.5 font-medium text-muted-foreground hover:text-destructive"
+              className="inline-flex items-center gap-1.5 text-[0.75rem] font-semibold text-muted-foreground hover:text-destructive"
             >
               <LogOut className="h-3.5 w-3.5" />
               {!sidebarCollapsed && <span>Salir</span>}
@@ -2350,6 +2700,12 @@ export function DashboardApp({
               onNavigateTab={(tab) =>
                 setActiveTab(tab === 'whatsapp' ? (isOwner ? 'users' : 'sales') : tab)
               }
+              soundEnabled={soundEnabled}
+              onToggleSound={handleToggleNotificationSound}
+              browserAlertsEnabled={browserAlertsEnabled}
+              browserPermission={browserPermission}
+              onEnableOrToggleBrowserAlerts={() => void handleEnableOrToggleBrowserAlerts()}
+              onTestAlert={handleTestNotificationAlert}
             />
 
             <button
@@ -2364,7 +2720,7 @@ export function DashboardApp({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 space-y-5 p-4 pb-24 sm:p-6 lg:pb-8">
+        <main className="mx-auto w-full max-w-6xl flex-1 space-y-5 p-4 pb-28 sm:p-6 lg:pb-16">
           {isPaused && (
             <AlertBanner tone="warning" role="status">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2770,57 +3126,17 @@ export function DashboardApp({
                         type="button"
                         variant={isRecording ? 'danger' : 'primary'}
                         size="md"
-                        onContextMenu={(e) => e.preventDefault()}
-                        onPointerDown={(e) => {
-                          pointerDownAtRef.current = Date.now();
-                          try {
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                          } catch {
-                            // ignore synthetic event capture errors
-                          }
-                          if (!isRecording && !isOpeningMicRef.current) {
-                            void startAudioRecording();
-                          }
-                        }}
-                        onPointerUp={(e) => {
-                          try {
-                            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                              e.currentTarget.releasePointerCapture(e.pointerId);
-                            }
-                          } catch {
-                            // ignore
-                          }
-                          const heldMs = Date.now() - pointerDownAtRef.current;
-                          if (isOpeningMicRef.current) {
-                            if (heldMs > 350) pendingStopOnStartRef.current = true;
-                            return;
-                          }
-                          if (isRecording && heldMs > 350) {
-                            stopAudioRecording();
-                          }
-                        }}
-                        onPointerCancel={() => {
+                        onClick={() => {
                           if (isOpeningMicRef.current) {
                             pendingStopOnStartRef.current = true;
                           } else if (isRecording) {
                             stopAudioRecording();
-                          }
-                        }}
-                        onClick={(e) => {
-                          if (e.detail === 0) {
-                            if (isRecording || isOpeningMicRef.current) {
-                              stopAudioRecording();
-                            } else {
-                              void startAudioRecording();
-                            }
-                            return;
-                          }
-                          if (isRecording && Date.now() - pointerDownAtRef.current <= 350) {
-                            stopAudioRecording();
+                          } else {
+                            void startAudioRecording();
                           }
                         }}
                         disabled={submittingSale || processingAudio || isPaused}
-                        className="touch-none select-none"
+                        className="select-none"
                       >
                         {isOpeningMic ? (
                           <>
@@ -2843,7 +3159,7 @@ export function DashboardApp({
                         ) : (
                           <>
                             <Mic className="h-4 w-4" />
-                            <span>Pulsá para hablar</span>
+                            <span>Tocá para hablar</span>
                           </>
                         )}
                       </Button>
@@ -2924,8 +3240,43 @@ export function DashboardApp({
             </motion.div>
           )}
 
-          {/* TAB: REFERRALS (Próximamente en Administración) */}
-          {activeTab === 'referrals' && (
+          {/* TAB: CONNECTED STOCK (Plan Stock Total) */}
+          {activeTab === 'stock' && (
+            <motion.div
+              key="tab-stock"
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
+            >
+              <StockModulePanel
+                planTier={session.tenant.planTier}
+                token={session.token}
+                role={session.profile.role}
+                refreshSignal={stockRefreshSignal}
+                onGoToPlans={() => setActiveTab('plans')}
+                onStockMutated={() => void refreshNotifications()}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: BOT ASISTENTE (Plan Bot Asistente & Stock Total) */}
+          {activeTab === 'assistant' && (
+            <motion.div
+              key="tab-assistant"
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
+            >
+              <BotAssistantPanel
+                planTier={session.tenant.planTier}
+                token={session.token}
+                onGoToPlans={() => setActiveTab('plans')}
+              />
+            </motion.div>
+          )}
+
+          {/* TAB: REFERRALS (OWNER ONLY · Próximamente) */}
+          {activeTab === 'referrals' && isOwner && (
             <motion.div
               key="tab-referrals"
               initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
@@ -3011,6 +3362,12 @@ export function DashboardApp({
                 onNavigateTab={(tab) =>
                   setActiveTab(tab === 'whatsapp' ? (isOwner ? 'users' : 'sales') : tab)
                 }
+                soundEnabled={soundEnabled}
+                onToggleSound={handleToggleNotificationSound}
+                browserAlertsEnabled={browserAlertsEnabled}
+                browserPermission={browserPermission}
+                onEnableOrToggleBrowserAlerts={() => void handleEnableOrToggleBrowserAlerts()}
+                onTestAlert={handleTestNotificationAlert}
               />
             </motion.div>
           )}
@@ -3036,8 +3393,8 @@ export function DashboardApp({
             </motion.div>
           )}
 
-          {/* TAB: ARCA INVOICING (Próximamente · Complete Interactive Simulation) */}
-          {activeTab === 'arca' && (
+          {/* TAB: ARCA INVOICING (OWNER ONLY · Próximamente) */}
+          {activeTab === 'arca' && isOwner && (
             <motion.div
               key="tab-arca"
               initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
@@ -3419,6 +3776,25 @@ export function DashboardApp({
             </motion.div>
           )}
 
+          {/* TAB: PLANS & TIERS */}
+          {activeTab === 'plans' && (
+            <motion.div
+              key="tab-plans"
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
+            >
+              <PlansModule
+                tenant={session.tenant}
+                role={session.profile.role}
+                authToken={session.token}
+                onChangePlan={handleChangePlan}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+                onTransferNotified={() => void refreshNotifications()}
+              />
+            </motion.div>
+          )}
+
           {/* TAB: SUBSCRIPTION & FULL EXCEL BACKUP */}
           {activeTab === 'subscription' && (
             <motion.div
@@ -3469,6 +3845,30 @@ export function DashboardApp({
                           ? 'No se están permitiendo cargas nuevas sobre la caja, pero toda tu historia sigue guardada. Podés bajar tus datos completos en Excel ahora mismo o renovar para volver a operar.'
                           : 'Tu comercio recibe audios, carga ventas al instante y guarda tu historial sin límites. Podés descargar tu respaldo completo en Excel en cualquier momento; si tu plan vence, la caja pasa a modo solo lectura sin borrar tus registros.'}
                       </p>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                        {(() => {
+                          const planDef = getPlanDefinition(session.tenant.planTier);
+                          const cycle = normalizeBillingCycle(session.tenant.billingCycle);
+                          const cycleOpt = getBillingCycleOption(cycle);
+                          const pricing = calculatePlanPricing(planDef.priceArs, cycle);
+                          return (
+                            <span className="rounded-md border border-border bg-muted/40 px-2.5 py-1 font-semibold text-foreground">
+                              {planDef.name} · {cycleOpt.shortLabel} ·{' '}
+                              {formatPlanPriceArs(pricing.effectiveMonthlyArs)}/mes
+                              {pricing.months > 1
+                                ? ` (Total ${formatPlanPriceArs(pricing.totalArs)})`
+                                : ''}
+                            </span>
+                          );
+                        })()}
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('plans')}
+                          className="font-semibold text-primary underline underline-offset-2 hover:opacity-85"
+                        >
+                          Ver descuentos o cambiar de plan →
+                        </button>
+                      </div>
                       {isPaused && session.tenant.pausedAt && (
                         <p className="mt-1.5 font-mono-num text-[0.6875rem] text-muted-foreground">
                           Vencido el{' '}
@@ -3599,6 +3999,15 @@ export function DashboardApp({
                   </Card>
                 )}
               </div>
+
+              <BankTransferCard
+                planTier={getPlanDefinition(session.tenant.planTier).id}
+                billingCycle={normalizeBillingCycle(session.tenant.billingCycle)}
+                kioscoName={session.tenant.name}
+                authToken={session.token}
+                role={session.profile.role}
+                onNotified={() => void refreshNotifications()}
+              />
             </motion.div>
           )}
 
@@ -3770,8 +4179,8 @@ export function DashboardApp({
                   </button>
                 </div>
 
-                <div className="space-y-1.5">
-                  {adminItems.map((item) => {
+                <div className="max-h-[60vh] space-y-1.5 overflow-y-auto">
+                  {mobileDrawerItems.map((item) => {
                     const Icon = item.icon;
                     const active = activeTab === item.id;
                     return (
@@ -3782,16 +4191,16 @@ export function DashboardApp({
                           setActiveTab(item.id);
                           setMobileMenuOpen(false);
                         }}
-                        className={`flex w-full items-center justify-between rounded-xl px-3.5 py-3 text-left text-sm font-medium transition-colors ${
+                        className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-3 text-left text-sm transition-all ${
                           active
-                            ? 'bg-primary/10 text-primary'
-                            : 'text-foreground hover:bg-muted/60'
+                            ? 'sidebar-nav-item-active font-bold'
+                            : 'border-transparent font-semibold text-foreground hover:bg-muted/60'
                         }`}
                       >
                         <span className="flex items-center gap-3">
                           <Icon
                             className={`h-4 w-4 ${
-                              active ? 'text-primary' : 'text-muted-foreground'
+                              active ? 'text-primary' : item.iconTone
                             }`}
                           />
                           <span>{item.label}</span>
@@ -3815,7 +4224,7 @@ export function DashboardApp({
                     }}
                     className="inline-flex items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2.5 text-xs font-medium text-foreground hover:bg-accent"
                   >
-                    <BookOpen className="h-4 w-4 text-primary" />
+                    <BookOpen className="sidebar-icon-tone-2 h-4 w-4" />
                     <span>Guía rápida</span>
                   </button>
                   <button
@@ -3827,7 +4236,7 @@ export function DashboardApp({
                     }}
                     className="inline-flex items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2.5 text-xs font-medium text-foreground hover:bg-accent"
                   >
-                    <Headphones className="h-4 w-4 text-primary" />
+                    <Headphones className="sidebar-icon-tone-3 h-4 w-4" />
                     <span>Soporte 24/7</span>
                   </button>
                 </div>
@@ -3841,7 +4250,7 @@ export function DashboardApp({
           aria-label="Navegación móvil"
           className="fixed right-0 bottom-0 left-0 z-40 grid min-h-16 grid-cols-5 border-t border-border bg-background/95 py-1.5 backdrop-blur-md lg:hidden"
         >
-          {operacionItems.map((item) => {
+          {mobileBottomOperacionItems.map((item) => {
             const Icon = item.icon;
             const active = !mobileMenuOpen && activeTab === item.id;
             return (
@@ -3859,7 +4268,9 @@ export function DashboardApp({
                 <div className="relative">
                   <Icon className="h-5 w-5" />
                   {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
-                    <span className="absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-destructive" />
+                    <span className="font-mono-num absolute -top-1.5 -right-2 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[0.5625rem] font-bold text-destructive-foreground shadow-xs">
+                      {item.badgeCount > 9 ? '9+' : item.badgeCount}
+                    </span>
                   )}
                 </div>
                 <span className="whitespace-nowrap">{item.shortLabel}</span>
@@ -3872,14 +4283,14 @@ export function DashboardApp({
             aria-expanded={mobileMenuOpen}
             onClick={() => setMobileMenuOpen((v) => !v)}
             className={`relative flex min-w-0 flex-col items-center justify-center gap-1 px-1 text-[0.6875rem] font-medium transition-colors ${
-              mobileMenuOpen || adminItems.some((a) => a.id === activeTab)
+              mobileMenuOpen || mobileDrawerItems.some((a) => a.id === activeTab)
                 ? 'text-primary'
                 : 'text-muted-foreground'
             }`}
           >
             <div className="relative">
               {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-              {!mobileMenuOpen && adminItems.some((a) => a.id === activeTab) && (
+              {!mobileMenuOpen && mobileDrawerItems.some((a) => a.id === activeTab) && (
                 <span className="absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-primary" />
               )}
             </div>
@@ -4182,6 +4593,9 @@ export function DashboardApp({
               </p>
               <ul className="mt-1.5 space-y-1">
                 <li>
+                  <strong className="text-foreground">Pesos y fiambres:</strong> entiende gramos y kilos fraccionados (<em>700 gramos de salame a 5600</em>, <em>un kilo y medio de pan</em>).
+                </li>
+                <li>
                   <strong className="text-foreground">Números argentinos:</strong> entiende <em>dos lucas</em>, <em>dos lucas y media</em> ($2.500), <em>quince mil</em> ($15.000) y litros (<em>2,25</em>).
                 </li>
                 <li>
@@ -4448,6 +4862,29 @@ export function DashboardApp({
           </div>
         )}
       </Modal>
+
+      {/* Floating Cross-Browser & Mobile Emergent Notification Popups */}
+      <NotificationToasts
+        toasts={toastNotifications}
+        nowMs={nowMs}
+        onDismiss={dismissToastNotification}
+        onOpenNotification={(note, targetTab) => {
+          dismissToastNotification(note.id);
+          if (!note.read && !note.id.startsWith('test-')) {
+            void handleMarkNotificationRead(note.id);
+          }
+          setActiveTab(targetTab === 'whatsapp' ? (isOwner ? 'users' : 'sales') : targetTab);
+        }}
+      />
+
+      {/* Floating Bot Asistente Quick Chat Widget */}
+      <FloatingBotWidget
+        planTier={session.tenant.planTier}
+        token={session.token}
+        hidden={activeTab === 'assistant' || mobileMenuOpen}
+        onGoToPlans={() => setActiveTab('plans')}
+        onExpandToTab={() => setActiveTab('assistant')}
+      />
 
       {/* Change Calculator Modal (triggered from header icon or cash confirmation cards) */}
       <ChangeCalculatorModal

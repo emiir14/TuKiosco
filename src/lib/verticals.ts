@@ -41,9 +41,9 @@ export const VERTICAL_LIST: VerticalConfig[] = [
       { label: 'Envase prestado · Marta (1x 1.25L)', amount: 'Pendiente' },
     ],
     exampleTotal: 'En el panel al instante',
-    problemHeadline: 'Cuando anotás ventas, proveedores, fiados y envases en hojas sueltas, siempre se pierde plata',
+    problemHeadline: 'Menos papeles sueltos, más control de tu caja',
     problemSubtitle:
-      'Un papel con lo que te dejó el distribuidor, otro con lo que ya pagaste, el cuaderno de fiados y una nota con quién se llevó el envase retornable. TuKiosco junta todo eso en un solo panel vivo para que cierres el día sin dudas.',
+      'Ventas, proveedores, fiados y envases en un panel vivo para cerrar el día sin dudas.',
     howHeadline: 'El panel donde anotás todo lo que pasa en tu mostrador',
     howFeatureHeadline: 'Una sola pantalla para saber qué entró, qué pagaste y qué te deben',
     howFeatureBody:
@@ -68,9 +68,9 @@ export const VERTICAL_LIST: VerticalConfig[] = [
       { label: '2x Speed Lata · Mercado Pago', amount: '$ 4.200' },
     ],
     exampleTotal: '+$ 12.800',
-    problemHeadline: 'Cuando rotan los turnos, el cuaderno no alcanza para saber qué pasó en el mostrador',
+    problemHeadline: 'Controlá los 3 turnos sin depender del cuaderno',
     problemSubtitle:
-      'En un maxikiosco abierto todo el día necesitás saber a qué hora arrancó cada turno, qué medio de pago entró de madrugada y asegurar que nadie cambie números del turno anterior.',
+      'Mirá a qué hora abrió cada cajero, qué billetera entró de madrugada y sellá los montos a la hora.',
     howHeadline: 'Control total para maxikioscos con múltiples cajeros',
     howFeatureHeadline: 'Audios al instante, hora real de apertura y candado de 1 hora',
     howFeatureBody:
@@ -95,9 +95,9 @@ export const VERTICAL_LIST: VerticalConfig[] = [
       { label: '2x Pan Lactal · Efectivo', amount: '$ 4.800' },
     ],
     exampleTotal: '+$ 7.900',
-    problemHeadline: 'Entre vecinos fiados, pagos al proveedor y caja diaria, los papeles se pierden',
+    problemHeadline: 'Fiados, balanza y pagos al día en un solo lugar',
     problemSubtitle:
-      'En una despensa de barrio atendés rápido entre balanza, heladera y mostrador. Si anotás el fiado en un papel y los gastos en otro, al final de la semana nunca te cierra el efectivo.',
+      'Dictá gramos de fiambre, pan o el fiado de cada vecino y cerrá la caja sin papeles perdidos.',
     howHeadline: 'Pensado para el día a día real de una despensa de barrio',
     howFeatureHeadline: 'Ventas, fiados por cliente y gastos de caja chica en un solo tablero',
     howFeatureBody:
@@ -122,9 +122,9 @@ export const VERTICAL_LIST: VerticalConfig[] = [
       { label: '1x Cuaderno tapa dura · Mercado Pago', amount: '$ 4.800' },
     ],
     exampleTotal: '+$ 7.300',
-    problemHeadline: 'Armar código de barras para cada artículo suelto de bazar o librería es imposible',
+    problemHeadline: 'Cobrá cientos de rubros sin cargar códigos de barras',
     problemSubtitle:
-      'Los sistemas tradicionales te exigen cargar miles de precios que en un polirrubro cambian todo el tiempo. Con TuKiosco dictás el producto y el precio del momento en segundos.',
+      'Dictás el producto y el precio del momento en segundos, sin listas interminables.',
     howHeadline: 'Simple para locales con mercadería variada todo el año',
     howFeatureHeadline: 'Sin códigos de barras, pero con ranking real y descarga Excel',
     howFeatureBody:

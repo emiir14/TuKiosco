@@ -112,25 +112,40 @@ export function createLocalSqliteD1(dbFilePath?: string): D1Database {
   const sqlite = new DatabaseSync(targetPath);
   sqlite.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
+  let batchQueue: Promise<unknown> = Promise.resolve();
+
   const d1 = {
     prepare(query: string): D1PreparedStatement {
       return new LocalD1PreparedStatement(sqlite, query) as unknown as D1PreparedStatement;
     },
-    async batch<T = unknown>(
+    batch<T = unknown>(
       statements: D1PreparedStatement[]
     ): Promise<D1Result<T>[]> {
-      const results: D1Result<T>[] = [];
-      sqlite.exec('BEGIN');
-      try {
-        for (const stmt of statements) {
-          results.push(await stmt.run<T>());
+      const runBatch = async (): Promise<D1Result<T>[]> => {
+        const results: D1Result<T>[] = [];
+        sqlite.exec('BEGIN');
+        try {
+          for (const stmt of statements) {
+            results.push(await stmt.run<T>());
+          }
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (err) {
+          try {
+            sqlite.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback error if transaction wasn't active
+          }
+          throw err;
         }
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
-      }
+      };
+
+      const next = batchQueue.then(runBatch, runBatch);
+      batchQueue = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
     },
     async exec(query: string): Promise<D1ExecResult> {
       sqlite.exec(query);

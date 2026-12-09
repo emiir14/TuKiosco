@@ -211,16 +211,16 @@ export function VoiceConfirmationCards({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditingId((prev) => (prev === op.tempId ? null : op.tempId))
-                    }
-                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
-                  >
-                    <Pencil className="h-3 w-3" />
-                    <span>{isEditing ? 'Listo' : 'Editar'}</span>
-                  </button>
+                  {!isEditing && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingId(op.tempId)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      <span>Editar</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onDiscardOperation(op.tempId)}
@@ -229,7 +229,7 @@ export function VoiceConfirmationCards({
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                  {operations.length > 1 && (
+                  {(operations.length > 1 || isEditing) && (
                     <Button
                       type="button"
                       variant="primary"

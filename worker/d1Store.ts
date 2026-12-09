@@ -4,16 +4,24 @@ import type {
   AppNotification,
   ArcaWaitlistEntry,
   AssumablePaymentMethod,
+  BillingCycle,
+  BotChatMessage,
   KioscoVoiceConfig,
   NotificationCategory,
   NotificationTargetTab,
   ParsedSaleDraft,
   PaymentMethod,
+  PlanTier,
   ProductCategory,
   ReferralRecord,
   SaleEntryType,
   SaleItem,
   SaleSource,
+  StockDeductionSummary,
+  StockItem,
+  StockMovement,
+  StockMovementReason,
+  StockUnit,
   SubscriptionStatus,
   SupportTicket,
   TenantProfile,
@@ -21,6 +29,12 @@ import type {
   VoiceOperationType,
   VoiceUsageSummary,
 } from '../src/types';
+import {
+  hasPlanCapability,
+  normalizeBillingCycle,
+  normalizePlanTier,
+} from '../src/lib/plans';
+import { computeStockDeltaForSale, findBestStockMatch } from '../src/lib/stockMatcher';
 import {
   DEFAULT_KIOSCO_VOICE_CONFIG,
   normalizeClientDictated,
@@ -64,6 +78,8 @@ const SCHEMA_STATEMENTS = [
     whatsapp_phone TEXT NOT NULL DEFAULT '+54 9 11 0000-0000',
     webhook_token TEXT NOT NULL UNIQUE,
     is_demo INTEGER NOT NULL DEFAULT 0,
+    plan_tier TEXT NOT NULL DEFAULT 'base' CHECK (plan_tier IN ('base', 'asistente', 'stock')),
+    billing_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK (billing_cycle IN ('monthly', 'semiannual', 'annual')),
     subscription_status TEXT NOT NULL DEFAULT 'active' CHECK (subscription_status IN ('active', 'paused')),
     paused_at TEXT,
     referral_code TEXT UNIQUE,
@@ -224,6 +240,47 @@ const SCHEMA_STATEMENTS = [
     locked_until TEXT,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS stock_items (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'Varios',
+    unit TEXT NOT NULL DEFAULT 'unidad' CHECK (unit IN ('unidad', 'kg', 'g', 'litro')),
+    quantity REAL NOT NULL DEFAULT 0,
+    min_quantity REAL NOT NULL DEFAULT 5,
+    sale_price REAL,
+    cost_price REAL,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_stock_tenant_name ON stock_items (tenant_id, name)`,
+  `CREATE TABLE IF NOT EXISTS stock_movements (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    stock_item_id TEXT NOT NULL REFERENCES stock_items(id) ON DELETE CASCADE,
+    stock_item_name TEXT NOT NULL,
+    sale_item_id TEXT,
+    delta REAL NOT NULL,
+    previous_quantity REAL NOT NULL,
+    new_quantity REAL NOT NULL,
+    reason TEXT NOT NULL,
+    note TEXT,
+    created_by_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_stock_movements_tenant_created ON stock_movements (tenant_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_stock_movements_sale ON stock_movements (sale_item_id)`,
+  `CREATE TABLE IF NOT EXISTS bot_messages (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    channel TEXT NOT NULL DEFAULT 'web' CHECK (channel IN ('web', 'whatsapp')),
+    content TEXT NOT NULL,
+    created_by_name TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bot_messages_tenant_created ON bot_messages (tenant_id, created_at ASC)`,
 ];
 
 // Bump tenants.data_version on every dashboard-visible mutation so the
@@ -237,6 +294,11 @@ const SYNC_TRIGGER_STATEMENTS = [
   `CREATE TRIGGER IF NOT EXISTS trg_notifications_ai AFTER INSERT ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
   `CREATE TRIGGER IF NOT EXISTS trg_notifications_au AFTER UPDATE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
   `CREATE TRIGGER IF NOT EXISTS trg_notifications_ad AFTER DELETE ON notifications BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_stock_items_ai AFTER INSERT ON stock_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_stock_items_au AFTER UPDATE ON stock_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_stock_items_ad AFTER DELETE ON stock_items BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_bot_messages_ai AFTER INSERT ON bot_messages BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = NEW.tenant_id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_bot_messages_ad AFTER DELETE ON bot_messages BEGIN UPDATE tenants SET data_version = data_version + 1 WHERE id = OLD.tenant_id; END`,
 ];
 
 const bootstrappedDbs = new WeakSet<object>();
@@ -282,6 +344,31 @@ async function ensureDbReady(db: D1Database): Promise<void> {
     ]);
   }
 
+  const hasPlanTier = (tenantColumns.results || []).some(
+    (column) => column.name === 'plan_tier'
+  );
+  if (!hasPlanTier) {
+    await db.batch([
+      db.prepare(
+        "ALTER TABLE tenants ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'base'"
+      ),
+      db
+        .prepare("UPDATE tenants SET plan_tier = 'stock' WHERE id = ?")
+        .bind(DEMO_TENANT_ID),
+    ]);
+  }
+
+  const hasBillingCycle = (tenantColumns.results || []).some(
+    (column) => column.name === 'billing_cycle'
+  );
+  if (!hasBillingCycle) {
+    await db
+      .prepare(
+        "ALTER TABLE tenants ADD COLUMN billing_cycle TEXT NOT NULL DEFAULT 'monthly'"
+      )
+      .run();
+  }
+
   // Existing databases created before payment_method_inferred existed need a
   // one-time migration; fresh databases already include the column.
   const saleColumns = await db
@@ -298,18 +385,36 @@ async function ensureDbReady(db: D1Database): Promise<void> {
       .run();
   }
 
-  // Existing databases created before brute-force login tracking need login_rate_limits.
-  await db
-    .prepare(
-      `CREATE TABLE IF NOT EXISTS login_rate_limits (
-        rate_key TEXT PRIMARY KEY,
-        failures INTEGER NOT NULL DEFAULT 0,
-        first_failure_at TEXT NOT NULL,
-        locked_until TEXT,
-        updated_at TEXT NOT NULL
-      )`
-    )
-    .run();
+  // Ensure newer tables & triggers exist on pre-existing D1/SQLite files.
+  await db.batch([
+    ...SCHEMA_STATEMENTS.slice(-8).map((sql) => db.prepare(sql)),
+    ...SYNC_TRIGGER_STATEMENTS.map((sql) => db.prepare(sql)),
+  ]);
+
+  // Ensure demo tenant has its seeded stock catalog even on upgraded databases.
+  const demoStockCount = await db
+    .prepare('SELECT COUNT(*) as cnt FROM stock_items WHERE tenant_id = ?')
+    .bind(DEMO_TENANT_ID)
+    .first<{ cnt: number }>();
+  if ((demoStockCount?.cnt || 0) === 0) {
+    const seed = await buildDemoSeedData();
+    const demoUpgradeStmts: D1PreparedStatement[] = [];
+    for (const st of seed.stockItems) {
+      demoUpgradeStmts.push(buildInsertStockItemStatement(db, st));
+    }
+    const demoBotCount = await db
+      .prepare('SELECT COUNT(*) as cnt FROM bot_messages WHERE tenant_id = ?')
+      .bind(DEMO_TENANT_ID)
+      .first<{ cnt: number }>();
+    if ((demoBotCount?.cnt || 0) === 0) {
+      for (const bm of seed.botMessages) {
+        demoUpgradeStmts.push(buildInsertBotMessageStatement(db, bm));
+      }
+    }
+    if (demoUpgradeStmts.length > 0) {
+      await db.batch(demoUpgradeStmts);
+    }
+  }
 
   bootstrappedDbs.add(db);
 }
@@ -323,9 +428,9 @@ async function seedDemoIntoDb(db: D1Database): Promise<void> {
       .prepare(
         `INSERT OR IGNORE INTO tenants (
           id, name, owner_email, whatsapp_phone, webhook_token, is_demo,
-          subscription_status, paused_at, referral_code, referred_by_tenant_id,
+          plan_tier, billing_cycle, subscription_status, paused_at, referral_code, referred_by_tenant_id,
           referral_bonus_months, whatsapp_activated, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         seed.tenant.id,
@@ -334,6 +439,8 @@ async function seedDemoIntoDb(db: D1Database): Promise<void> {
         seed.tenant.whatsappPhone,
         seed.tenant.webhookToken,
         1,
+        seed.tenant.planTier || 'stock',
+        seed.tenant.billingCycle || 'monthly',
         seed.tenant.subscriptionStatus || 'active',
         seed.tenant.pausedAt || null,
         seed.tenant.referralCode || 'ELSOL-1MES',
@@ -417,6 +524,14 @@ async function seedDemoIntoDb(db: D1Database): Promise<void> {
     );
   }
 
+  for (const st of seed.stockItems) {
+    stmts.push(buildInsertStockItemStatement(db, st));
+  }
+
+  for (const bm of seed.botMessages) {
+    stmts.push(buildInsertBotMessageStatement(db, bm));
+  }
+
   await db.batch(stmts);
 }
 
@@ -484,6 +599,18 @@ function mapTenantRow(row: Record<string, unknown>): StoredTenant {
     whatsappPhone: String(row.whatsapp_phone || '+54 9 11 0000-0000'),
     webhookToken: String(row.webhook_token),
     isDemo: Boolean(row.is_demo),
+    planTier: normalizePlanTier(
+      row.plan_tier !== undefined && row.plan_tier !== null
+        ? String(row.plan_tier)
+        : row.is_demo
+        ? 'stock'
+        : 'base'
+    ),
+    billingCycle: normalizeBillingCycle(
+      row.billing_cycle !== undefined && row.billing_cycle !== null
+        ? String(row.billing_cycle)
+        : 'monthly'
+    ),
     subscriptionStatus: (row.subscription_status as SubscriptionStatus) || 'active',
     ...(row.paused_at ? { pausedAt: String(row.paused_at) } : {}),
     ...(row.referral_code ? { referralCode: String(row.referral_code) } : {}),
@@ -643,6 +770,116 @@ function buildInsertSaleStatement(db: D1Database, item: SaleItem): D1PreparedSta
     );
 }
 
+function mapStockItemRow(row: Record<string, unknown>): StockItem {
+  let aliases: string[] = [];
+  if (typeof row.aliases_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.aliases_json);
+      if (Array.isArray(parsed)) {
+        aliases = parsed.map((a) => String(a).trim()).filter(Boolean);
+      }
+    } catch {
+      aliases = [];
+    }
+  }
+  const rawUnit = String(row.unit || 'unidad');
+  const unit: StockUnit =
+    rawUnit === 'kg' || rawUnit === 'g' || rawUnit === 'litro' ? rawUnit : 'unidad';
+
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    name: String(row.name),
+    category: (row.category as ProductCategory) || 'Varios',
+    unit,
+    quantity: Number(row.quantity || 0),
+    minQuantity: Number(row.min_quantity ?? 5),
+    ...(row.sale_price !== null && row.sale_price !== undefined
+      ? { salePrice: Number(row.sale_price) }
+      : {}),
+    ...(row.cost_price !== null && row.cost_price !== undefined
+      ? { costPrice: Number(row.cost_price) }
+      : {}),
+    aliases,
+    updatedAt: String(row.updated_at),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapStockMovementRow(row: Record<string, unknown>): StockMovement {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    stockItemId: String(row.stock_item_id),
+    stockItemName: String(row.stock_item_name),
+    ...(row.sale_item_id ? { saleItemId: String(row.sale_item_id) } : {}),
+    delta: Number(row.delta || 0),
+    previousQuantity: Number(row.previous_quantity || 0),
+    newQuantity: Number(row.new_quantity || 0),
+    reason: (row.reason as StockMovementReason) || 'manual_adjustment',
+    ...(row.note ? { note: String(row.note) } : {}),
+    createdByName: String(row.created_by_name),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapBotMessageRow(row: Record<string, unknown>): BotChatMessage {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    role: row.role === 'assistant' ? 'assistant' : 'user',
+    channel: row.channel === 'whatsapp' ? 'whatsapp' : 'web',
+    content: String(row.content),
+    ...(row.created_by_name ? { createdByName: String(row.created_by_name) } : {}),
+    createdAt: String(row.created_at),
+  };
+}
+
+function buildInsertStockItemStatement(db: D1Database, item: StockItem): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT OR IGNORE INTO stock_items (
+        id, tenant_id, name, category, unit, quantity, min_quantity,
+        sale_price, cost_price, aliases_json, updated_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      item.id,
+      item.tenantId,
+      item.name,
+      item.category,
+      item.unit,
+      item.quantity,
+      item.minQuantity,
+      item.salePrice ?? null,
+      item.costPrice ?? null,
+      JSON.stringify(item.aliases || []),
+      item.updatedAt,
+      item.createdAt
+    );
+}
+
+function buildInsertBotMessageStatement(
+  db: D1Database,
+  msg: BotChatMessage
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT OR IGNORE INTO bot_messages (
+        id, tenant_id, role, channel, content, created_by_name, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      msg.id,
+      msg.tenantId,
+      msg.role,
+      msg.channel,
+      msg.content,
+      msg.createdByName || null,
+      msg.createdAt
+    );
+}
+
 function generateReferralCode(kioscoName: string): string {
   const clean = kioscoName
     .normalize('NFD')
@@ -697,6 +934,8 @@ export async function getActiveAuthContext(
         t.whatsapp_phone AS t_whatsapp_phone,
         t.webhook_token AS t_webhook_token,
         t.is_demo AS t_is_demo,
+        t.plan_tier AS t_plan_tier,
+        t.billing_cycle AS t_billing_cycle,
         t.subscription_status AS t_subscription_status,
         t.paused_at AS t_paused_at,
         t.referral_code AS t_referral_code,
@@ -735,6 +974,8 @@ export async function getActiveAuthContext(
       whatsapp_phone: row.t_whatsapp_phone,
       webhook_token: row.t_webhook_token,
       is_demo: row.t_is_demo,
+      plan_tier: row.t_plan_tier,
+      billing_cycle: row.t_billing_cycle,
       subscription_status: row.t_subscription_status,
       paused_at: row.t_paused_at,
       referral_code: row.t_referral_code,
@@ -893,6 +1134,8 @@ export async function createTenantAndOwner(
     password: string;
     whatsappPhone: string;
     referralCode?: string;
+    planTier?: PlanTier;
+    billingCycle?: BillingCycle;
   },
   hashPasswordFn: PasswordHashFn = hashPassword
 ): Promise<{ tenant: StoredTenant; profile: TenantProfile }> {
@@ -908,6 +1151,8 @@ export async function createTenantAndOwner(
   const referrer = input.referralCode
     ? await getTenantByReferralCode(db, input.referralCode)
     : undefined;
+  const planTier = normalizePlanTier(input.planTier);
+  const billingCycle = normalizeBillingCycle(input.billingCycle);
 
   const tenant: StoredTenant = {
     id: tenantId,
@@ -916,6 +1161,8 @@ export async function createTenantAndOwner(
     whatsappPhone: input.whatsappPhone.trim() || '+54 9 11 0000-0000',
     webhookToken: `kv_${randomHex(6)}`,
     isDemo: false,
+    planTier,
+    billingCycle,
     subscriptionStatus: 'active',
     referralCode: generateReferralCode(input.kioscoName),
     ...(referrer ? { referredByTenantId: referrer.id } : {}),
@@ -942,9 +1189,9 @@ export async function createTenantAndOwner(
       .prepare(
         `INSERT INTO tenants (
           id, name, owner_email, whatsapp_phone, webhook_token, is_demo,
-          subscription_status, paused_at, referral_code, referred_by_tenant_id,
+          plan_tier, billing_cycle, subscription_status, paused_at, referral_code, referred_by_tenant_id,
           referral_bonus_months, whatsapp_activated, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         tenant.id,
@@ -953,6 +1200,8 @@ export async function createTenantAndOwner(
         tenant.whatsappPhone,
         tenant.webhookToken,
         0,
+        planTier,
+        billingCycle,
         'active',
         null,
         tenant.referralCode || null,
@@ -1364,7 +1613,7 @@ export async function insertSalesItems(
       estimatedCostUsd?: number;
     };
   }
-): Promise<SaleItem[]> {
+): Promise<{ items: SaleItem[]; stockUpdates: StockDeductionSummary[] }> {
   await ensureDbReady(db);
 
   if (input.idempotencyKey) {
@@ -1379,7 +1628,10 @@ export async function insertSalesItems(
         const ids = JSON.parse(existingIdem.sale_ids_json) as string[];
         if (ids.length > 0) {
           const allSales = await listSalesForTenant(db, input.tenantId);
-          return allSales.filter((s) => ids.includes(s.id));
+          return {
+            items: allSales.filter((s) => ids.includes(s.id)),
+            stockUpdates: [],
+          };
         }
       } catch {
         // Ignore corrupt JSON
@@ -1542,7 +1794,13 @@ export async function insertSalesItems(
   }
 
   await db.batch(stmts);
-  return created;
+  const stockUpdates = await applyStockSyncForSales(
+    db,
+    input.tenantId,
+    created,
+    input.profileName
+  );
+  return { items: created, stockUpdates };
 }
 
 export async function updateSaleItem(
@@ -1624,6 +1882,19 @@ export async function updateSaleItem(
     )
     .run();
 
+  if (
+    existing.productName !== updated.productName ||
+    existing.quantity !== updated.quantity
+  ) {
+    await adjustStockForEditedSale(
+      db,
+      tenantId,
+      existing,
+      updated,
+      editor?.name || existing.createdByName
+    );
+  }
+
   return updated;
 }
 
@@ -1695,9 +1966,11 @@ export async function returnEnvaseItem(
 export async function deleteSaleItem(
   db: D1Database,
   saleId: string,
-  tenantId: string
+  tenantId: string,
+  actorName: string = 'Sistema'
 ): Promise<boolean> {
   await ensureDbReady(db);
+  await reverseStockMovementsForSale(db, tenantId, saleId, actorName);
   const res = await db
     .prepare('DELETE FROM sales_items WHERE id = ? AND tenant_id = ?')
     .bind(saleId, tenantId)
@@ -1970,6 +2243,856 @@ export async function updateTenantSubscription(
     .run();
 
   return (await getTenantById(db, tenantId)) || null;
+}
+
+export async function updateTenantPlanTier(
+  db: D1Database,
+  tenantId: string,
+  planTier: PlanTier,
+  billingCycle?: BillingCycle
+): Promise<StoredTenant | null> {
+  const existing = await getTenantById(db, tenantId);
+  if (!existing) return null;
+  const normalizedTier = normalizePlanTier(planTier);
+  const normalizedCycle = billingCycle
+    ? normalizeBillingCycle(billingCycle)
+    : existing.billingCycle || 'monthly';
+  await db
+    .prepare('UPDATE tenants SET plan_tier = ?, billing_cycle = ? WHERE id = ?')
+    .bind(normalizedTier, normalizedCycle, tenantId)
+    .run();
+  return (await getTenantById(db, tenantId)) || null;
+}
+
+async function applyStockSyncForSales(
+  db: D1Database,
+  tenantId: string,
+  sales: SaleItem[],
+  actorName: string
+): Promise<StockDeductionSummary[]> {
+  if (sales.length === 0) return [];
+  const tenant = await getTenantById(db, tenantId);
+  if (!tenant || !hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return [];
+  }
+
+  const stockRowsRes = await db
+    .prepare('SELECT * FROM stock_items WHERE tenant_id = ?')
+    .bind(tenantId)
+    .all<Record<string, unknown>>();
+  const stockItems = (stockRowsRes.results || []).map(mapStockItemRow);
+  if (stockItems.length === 0) return [];
+
+  const summaries: StockDeductionSummary[] = [];
+  const stmts: D1PreparedStatement[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const sale of sales) {
+    const match = findBestStockMatch(sale.productName, stockItems);
+    if (!match) continue;
+    const stockItem = match.item;
+    const delta = computeStockDeltaForSale(sale, stockItem);
+    if (delta === 0) continue;
+
+    const prevQty = stockItem.quantity;
+    const nextQty = Math.max(0, Math.round((prevQty + delta) * 1000) / 1000);
+    stockItem.quantity = nextQty;
+
+    const reason: StockMovementReason =
+      delta < 0 ? 'sale_deduction' : 'compra_addition';
+    const note =
+      delta < 0
+        ? `Venta ${sale.productName} (${sale.quantity})`
+        : `Compra ${sale.productName} (${sale.quantity})`;
+
+    stmts.push(
+      db
+        .prepare('UPDATE stock_items SET quantity = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(nextQty, nowIso, stockItem.id, tenantId),
+      db
+        .prepare(
+          `INSERT INTO stock_movements (
+            id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+            delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+          tenantId,
+          stockItem.id,
+          stockItem.name,
+          sale.id,
+          delta,
+          prevQty,
+          nextQty,
+          reason,
+          note,
+          actorName,
+          nowIso
+        )
+    );
+
+    const crossedIntoLow = nextQty <= stockItem.minQuantity && prevQty > stockItem.minQuantity;
+    if (crossedIntoLow) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO notifications (
+              id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            `notif_${crypto.randomUUID().slice(0, 10)}`,
+            tenantId,
+            'Stock bajo para reponer',
+            `${stockItem.name} quedó en ${nextQty} ${stockItem.unit} (mínimo ${stockItem.minQuantity}).`,
+            'alert',
+            0,
+            'stock',
+            `${nextQty} ${stockItem.unit}`,
+            nowIso
+          )
+      );
+    }
+
+    summaries.push({
+      stockItemId: stockItem.id,
+      stockItemName: stockItem.name,
+      unit: stockItem.unit,
+      delta,
+      previousQuantity: prevQty,
+      newQuantity: nextQty,
+      lowStock: nextQty <= stockItem.minQuantity,
+      saleProductName: sale.productName,
+    });
+  }
+
+  if (stmts.length > 0) {
+    await db.batch(stmts);
+  }
+  return summaries;
+}
+
+async function reverseStockMovementsForSale(
+  db: D1Database,
+  tenantId: string,
+  saleId: string,
+  actorName: string
+): Promise<void> {
+  const movRes = await db
+    .prepare(
+      'SELECT * FROM stock_movements WHERE tenant_id = ? AND sale_item_id = ? ORDER BY created_at DESC'
+    )
+    .bind(tenantId, saleId)
+    .all<Record<string, unknown>>();
+  const movements = (movRes.results || []).map(mapStockMovementRow);
+  if (movements.length === 0) return;
+
+  // Calculamos el delta neto ya aplicado a cada producto para este saleId
+  const netByStock = new Map<string, number>();
+  for (const m of movements) {
+    netByStock.set(m.stockItemId, (netByStock.get(m.stockItemId) || 0) + m.delta);
+  }
+
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+  for (const [stockItemId, appliedDelta] of netByStock.entries()) {
+    const reverseDelta = Math.round(-appliedDelta * 1000) / 1000;
+    if (reverseDelta === 0) continue;
+    const row = await db
+      .prepare('SELECT * FROM stock_items WHERE id = ? AND tenant_id = ?')
+      .bind(stockItemId, tenantId)
+      .first<Record<string, unknown>>();
+    if (!row) continue;
+    const item = mapStockItemRow(row);
+    const prevQty = item.quantity;
+    const nextQty = Math.max(0, Math.round((prevQty + reverseDelta) * 1000) / 1000);
+    stmts.push(
+      db
+        .prepare('UPDATE stock_items SET quantity = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(nextQty, nowIso, item.id, tenantId),
+      db
+        .prepare(
+          `INSERT INTO stock_movements (
+            id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+            delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+          tenantId,
+          item.id,
+          item.name,
+          null,
+          reverseDelta,
+          prevQty,
+          nextQty,
+          'sale_reversal',
+          'Reversa por anulación o borrado de venta',
+          actorName,
+          nowIso
+        )
+    );
+  }
+
+  if (stmts.length > 0) {
+    await db.batch(stmts);
+  }
+}
+
+async function adjustStockForEditedSale(
+  db: D1Database,
+  tenantId: string,
+  prevSale: SaleItem,
+  nextSale: SaleItem,
+  actorName: string
+): Promise<void> {
+  const tenant = await getTenantById(db, tenantId);
+  if (!tenant || !hasPlanCapability(tenant.planTier, 'stock_sync')) return;
+
+  const existingMov = await db
+    .prepare('SELECT stock_item_id FROM stock_movements WHERE tenant_id = ? AND sale_item_id = ? LIMIT 1')
+    .bind(tenantId, prevSale.id)
+    .first<{ stock_item_id: string }>();
+  if (!existingMov) return;
+
+  const stockRow = await db
+    .prepare('SELECT * FROM stock_items WHERE id = ? AND tenant_id = ?')
+    .bind(existingMov.stock_item_id, tenantId)
+    .first<Record<string, unknown>>();
+  if (!stockRow) return;
+
+  const stockItem = mapStockItemRow(stockRow);
+  const oldDelta = computeStockDeltaForSale(prevSale, stockItem);
+  const newDelta = computeStockDeltaForSale(nextSale, stockItem);
+  const diff = Math.round((newDelta - oldDelta) * 1000) / 1000;
+  if (diff === 0) return;
+
+  const prevQty = stockItem.quantity;
+  const nextQty = Math.max(0, Math.round((prevQty + diff) * 1000) / 1000);
+  const nowIso = new Date().toISOString();
+
+  await db.batch([
+    db
+      .prepare('UPDATE stock_items SET quantity = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .bind(nextQty, nowIso, stockItem.id, tenantId),
+    db
+      .prepare(
+        `INSERT INTO stock_movements (
+          id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+          delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+        tenantId,
+        stockItem.id,
+        stockItem.name,
+        nextSale.id,
+        diff,
+        prevQty,
+        nextQty,
+        'sale_edit_adjustment',
+        `Ajuste edición (${prevSale.quantity} → ${nextSale.quantity})`,
+        actorName,
+        nowIso
+      ),
+  ]);
+}
+
+export async function listStockForTenant(
+  db: D1Database,
+  tenantId: string
+): Promise<{ items: StockItem[]; movements: StockMovement[] }> {
+  await ensureDbReady(db);
+  const [itemsRes, movRes] = await db.batch([
+    db
+      .prepare('SELECT * FROM stock_items WHERE tenant_id = ? ORDER BY name ASC')
+      .bind(tenantId),
+    db
+      .prepare('SELECT * FROM stock_movements WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 120')
+      .bind(tenantId),
+  ]);
+
+  return {
+    items: ((itemsRes.results || []) as Array<Record<string, unknown>>).map(mapStockItemRow),
+    movements: ((movRes.results || []) as Array<Record<string, unknown>>).map(
+      mapStockMovementRow
+    ),
+  };
+}
+
+export async function createStockItem(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    name: string;
+    category: ProductCategory;
+    unit: StockUnit;
+    quantity: number;
+    minQuantity: number;
+    salePrice?: number;
+    costPrice?: number;
+    aliases?: string[];
+    actorName: string;
+  }
+): Promise<StockItem> {
+  await ensureDbReady(db);
+  const nowIso = new Date().toISOString();
+  const qty = Math.max(0, Math.round(input.quantity * 1000) / 1000);
+  const item: StockItem = {
+    id: `stk_${crypto.randomUUID().slice(0, 10)}`,
+    tenantId: input.tenantId,
+    name: input.name.trim(),
+    category: input.category || 'Varios',
+    unit: input.unit || 'unidad',
+    quantity: qty,
+    minQuantity: Math.max(0, Math.round(input.minQuantity * 1000) / 1000),
+    ...(typeof input.salePrice === 'number' && input.salePrice >= 0
+      ? { salePrice: input.salePrice }
+      : {}),
+    ...(typeof input.costPrice === 'number' && input.costPrice >= 0
+      ? { costPrice: input.costPrice }
+      : {}),
+    aliases: (input.aliases || []).map((a) => a.trim()).filter(Boolean),
+    updatedAt: nowIso,
+    createdAt: nowIso,
+  };
+
+  const stmts: D1PreparedStatement[] = [buildInsertStockItemStatement(db, item)];
+  if (qty > 0) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO stock_movements (
+            id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+            delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+          input.tenantId,
+          item.id,
+          item.name,
+          null,
+          qty,
+          0,
+          qty,
+          'initial_stock',
+          'Stock inicial',
+          input.actorName,
+          nowIso
+        )
+    );
+  }
+  if (qty <= item.minQuantity) {
+    stmts.push(buildLowStockNotificationStatement(db, input.tenantId, item, nowIso));
+  }
+  await db.batch(stmts);
+  return item;
+}
+
+function buildLowStockNotificationStatement(
+  db: D1Database,
+  tenantId: string,
+  item: Pick<StockItem, 'name' | 'quantity' | 'minQuantity' | 'unit'>,
+  nowIso: string
+): D1PreparedStatement {
+  const unitSuffix = item.unit === 'unidad' ? 'u.' : item.unit;
+  return db
+    .prepare(
+      `INSERT INTO notifications (
+        id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      `notif_${crypto.randomUUID().slice(0, 10)}`,
+      tenantId,
+      'Stock bajo para reponer',
+      `${item.name} quedó en ${item.quantity} ${unitSuffix} (mínimo ${item.minQuantity}).`,
+      'alert',
+      0,
+      'stock',
+      `${item.quantity} ${unitSuffix}`,
+      nowIso
+    );
+}
+
+export async function updateStockItem(
+  db: D1Database,
+  itemId: string,
+  tenantId: string,
+  patch: Partial<{
+    name: string;
+    category: ProductCategory;
+    unit: StockUnit;
+    quantity: number;
+    minQuantity: number;
+    salePrice: number | null;
+    costPrice: number | null;
+    aliases: string[];
+  }>,
+  actorName: string = 'Dueño'
+): Promise<StockItem | null> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT * FROM stock_items WHERE id = ? AND tenant_id = ?')
+    .bind(itemId, tenantId)
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+
+  const existing = mapStockItemRow(row);
+  const nowIso = new Date().toISOString();
+  const nextQty =
+    typeof patch.quantity === 'number' && Number.isFinite(patch.quantity)
+      ? Math.max(0, Math.round(patch.quantity * 1000) / 1000)
+      : existing.quantity;
+
+  const updated: StockItem = {
+    ...existing,
+    name: patch.name?.trim() || existing.name,
+    category: patch.category || existing.category,
+    unit: patch.unit || existing.unit,
+    quantity: nextQty,
+    minQuantity:
+      typeof patch.minQuantity === 'number' && Number.isFinite(patch.minQuantity)
+        ? Math.max(0, Math.round(patch.minQuantity * 1000) / 1000)
+        : existing.minQuantity,
+    salePrice:
+      patch.salePrice === null
+        ? undefined
+        : typeof patch.salePrice === 'number' && patch.salePrice >= 0
+        ? patch.salePrice
+        : existing.salePrice,
+    costPrice:
+      patch.costPrice === null
+        ? undefined
+        : typeof patch.costPrice === 'number' && patch.costPrice >= 0
+        ? patch.costPrice
+        : existing.costPrice,
+    aliases: Array.isArray(patch.aliases)
+      ? patch.aliases.map((a) => a.trim()).filter(Boolean)
+      : existing.aliases,
+    updatedAt: nowIso,
+  };
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE stock_items SET
+          name = ?, category = ?, unit = ?, quantity = ?, min_quantity = ?,
+          sale_price = ?, cost_price = ?, aliases_json = ?, updated_at = ?
+         WHERE id = ? AND tenant_id = ?`
+      )
+      .bind(
+        updated.name,
+        updated.category,
+        updated.unit,
+        updated.quantity,
+        updated.minQuantity,
+        updated.salePrice ?? null,
+        updated.costPrice ?? null,
+        JSON.stringify(updated.aliases),
+        nowIso,
+        itemId,
+        tenantId
+      ),
+  ];
+
+  const diff = Math.round((nextQty - existing.quantity) * 1000) / 1000;
+  if (diff !== 0) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO stock_movements (
+            id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+            delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+          tenantId,
+          updated.id,
+          updated.name,
+          null,
+          diff,
+          existing.quantity,
+          updated.quantity,
+          'manual_adjustment',
+          'Edición manual de stock',
+          actorName,
+          nowIso
+        )
+    );
+  }
+
+  const crossedLowStock =
+    updated.quantity <= updated.minQuantity &&
+    (existing.quantity > existing.minQuantity || updated.minQuantity > existing.minQuantity);
+  if (crossedLowStock) {
+    stmts.push(buildLowStockNotificationStatement(db, tenantId, updated, nowIso));
+  }
+
+  await db.batch(stmts);
+  return updated;
+}
+
+export async function adjustStockItem(
+  db: D1Database,
+  itemId: string,
+  tenantId: string,
+  delta: number,
+  note: string,
+  actorName: string
+): Promise<StockItem | null> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare('SELECT * FROM stock_items WHERE id = ? AND tenant_id = ?')
+    .bind(itemId, tenantId)
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+
+  const existing = mapStockItemRow(row);
+  const nextQty = Math.max(0, Math.round((existing.quantity + delta) * 1000) / 1000);
+  const actualDelta = Math.round((nextQty - existing.quantity) * 1000) / 1000;
+  const nowIso = new Date().toISOString();
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare('UPDATE stock_items SET quantity = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .bind(nextQty, nowIso, itemId, tenantId),
+    db
+      .prepare(
+        `INSERT INTO stock_movements (
+          id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+          delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+        tenantId,
+        existing.id,
+        existing.name,
+        null,
+        actualDelta,
+        existing.quantity,
+        nextQty,
+        'manual_adjustment',
+        note.trim() || (delta >= 0 ? 'Reposición manual' : 'Ajuste manual'),
+        actorName,
+        nowIso
+      ),
+  ];
+
+  const updatedItem: StockItem = {
+    ...existing,
+    quantity: nextQty,
+    updatedAt: nowIso,
+  };
+
+  if (nextQty <= existing.minQuantity && existing.quantity > existing.minQuantity) {
+    stmts.push(buildLowStockNotificationStatement(db, tenantId, updatedItem, nowIso));
+  }
+
+  await db.batch(stmts);
+
+  return updatedItem;
+}
+
+export async function bulkImportStockItems(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    actorName: string;
+    mode: 'upsert' | 'skip_existing';
+    rows: Array<{
+      name: string;
+      category: ProductCategory;
+      unit: StockUnit;
+      quantity: number;
+      minQuantity: number;
+      salePrice?: number;
+      costPrice?: number;
+      aliases?: string[];
+    }>;
+  }
+): Promise<{
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  lowStockItems: Array<{ name: string; quantity: number; minQuantity: number; unit: StockUnit }>;
+}> {
+  await ensureDbReady(db);
+  const nowIso = new Date().toISOString();
+
+  const existingRes = await db
+    .prepare('SELECT * FROM stock_items WHERE tenant_id = ?')
+    .bind(input.tenantId)
+    .all<Record<string, unknown>>();
+  const existingMap = new Map<string, StockItem>();
+  for (const r of existingRes.results || []) {
+    const mapped = mapStockItemRow(r);
+    existingMap.set(mapped.name.trim().toLowerCase(), mapped);
+  }
+
+  let importedCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+  const lowStockItems: Array<{
+    name: string;
+    quantity: number;
+    minQuantity: number;
+    unit: StockUnit;
+  }> = [];
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const raw of input.rows) {
+    const cleanName = raw.name.trim();
+    if (!cleanName) {
+      skippedCount += 1;
+      continue;
+    }
+    const key = cleanName.toLowerCase();
+    const qty = Math.max(0, Math.round((Number(raw.quantity) || 0) * 1000) / 1000);
+    const minQty = Math.max(0, Math.round((Number(raw.minQuantity) || 0) * 1000) / 1000);
+    const cleanAliases = (raw.aliases || []).map((a) => a.trim()).filter(Boolean).slice(0, 15);
+    const existing = existingMap.get(key);
+
+    if (existing) {
+      if (input.mode === 'skip_existing') {
+        skippedCount += 1;
+        continue;
+      }
+
+      const nextAliases = Array.from(new Set([...existing.aliases, ...cleanAliases])).slice(0, 15);
+      const nextSalePrice =
+        typeof raw.salePrice === 'number' && raw.salePrice >= 0 ? raw.salePrice : existing.salePrice;
+      const nextCostPrice =
+        typeof raw.costPrice === 'number' && raw.costPrice >= 0 ? raw.costPrice : existing.costPrice;
+      const nextCategory = raw.category || existing.category;
+      const nextUnit = raw.unit || existing.unit;
+
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE stock_items SET
+              category = ?, unit = ?, quantity = ?, min_quantity = ?,
+              sale_price = ?, cost_price = ?, aliases_json = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ?`
+          )
+          .bind(
+            nextCategory,
+            nextUnit,
+            qty,
+            minQty,
+            nextSalePrice ?? null,
+            nextCostPrice ?? null,
+            JSON.stringify(nextAliases),
+            nowIso,
+            existing.id,
+            input.tenantId
+          )
+      );
+
+      const delta = Math.round((qty - existing.quantity) * 1000) / 1000;
+      if (delta !== 0) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO stock_movements (
+                id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+                delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+              input.tenantId,
+              existing.id,
+              existing.name,
+              null,
+              delta,
+              existing.quantity,
+              qty,
+              'manual_adjustment',
+              'Actualizado desde documento importado',
+              input.actorName,
+              nowIso
+            )
+        );
+      }
+
+      if (qty <= minQty) {
+        lowStockItems.push({ name: existing.name, quantity: qty, minQuantity: minQty, unit: nextUnit });
+      }
+      updatedCount += 1;
+      continue;
+    }
+
+    const newItem: StockItem = {
+      id: `stk_${crypto.randomUUID().slice(0, 10)}`,
+      tenantId: input.tenantId,
+      name: cleanName,
+      category: raw.category || 'Varios',
+      unit: raw.unit || 'unidad',
+      quantity: qty,
+      minQuantity: minQty,
+      ...(typeof raw.salePrice === 'number' && raw.salePrice >= 0
+        ? { salePrice: raw.salePrice }
+        : {}),
+      ...(typeof raw.costPrice === 'number' && raw.costPrice >= 0
+        ? { costPrice: raw.costPrice }
+        : {}),
+      aliases: cleanAliases,
+      updatedAt: nowIso,
+      createdAt: nowIso,
+    };
+
+    existingMap.set(key, newItem);
+    stmts.push(buildInsertStockItemStatement(db, newItem));
+    if (qty > 0) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO stock_movements (
+              id, tenant_id, stock_item_id, stock_item_name, sale_item_id,
+              delta, previous_quantity, new_quantity, reason, note, created_by_name, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            `stkmov_${crypto.randomUUID().slice(0, 10)}`,
+            input.tenantId,
+            newItem.id,
+            newItem.name,
+            null,
+            qty,
+            0,
+            qty,
+            'initial_stock',
+            'Importado desde documento',
+            input.actorName,
+            nowIso
+          )
+      );
+    }
+    if (qty <= minQty) {
+      lowStockItems.push({ name: newItem.name, quantity: qty, minQuantity: minQty, unit: newItem.unit });
+    }
+    importedCount += 1;
+  }
+
+  if (lowStockItems.length > 0 && lowStockItems.length <= 3) {
+    for (const low of lowStockItems) {
+      stmts.push(buildLowStockNotificationStatement(db, input.tenantId, low, nowIso));
+    }
+  } else if (lowStockItems.length > 3) {
+    const sampleNames = lowStockItems
+      .slice(0, 3)
+      .map((l) => l.name)
+      .join(', ');
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO notifications (
+            id, tenant_id, title, body, category, read, target_tab, amount_label, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          `notif_${crypto.randomUUID().slice(0, 10)}`,
+          input.tenantId,
+          'Stock bajo en productos importados',
+          `${lowStockItems.length} productos ingresaron por debajo del mínimo (${sampleNames} y más).`,
+          'alert',
+          0,
+          'stock',
+          `${lowStockItems.length} ítems`,
+          nowIso
+        )
+    );
+  }
+
+  // Ejecutamos en bloques de 75 sentencias para respetar límites de batch en D1
+  for (let i = 0; i < stmts.length; i += 75) {
+    await db.batch(stmts.slice(i, i + 75));
+  }
+
+  return {
+    importedCount,
+    updatedCount,
+    skippedCount,
+    lowStockItems,
+  };
+}
+
+export async function deleteStockItem(
+  db: D1Database,
+  itemId: string,
+  tenantId: string
+): Promise<boolean> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare('DELETE FROM stock_items WHERE id = ? AND tenant_id = ?')
+    .bind(itemId, tenantId)
+    .run();
+  return Number(res.meta?.changes || 0) > 0;
+}
+
+export async function listBotMessages(
+  db: D1Database,
+  tenantId: string,
+  limit: number = 60
+): Promise<BotChatMessage[]> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare(
+      'SELECT * FROM bot_messages WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?'
+    )
+    .bind(tenantId, Math.min(Math.max(limit, 1), 150))
+    .all<Record<string, unknown>>();
+  return ((res.results || []) as Array<Record<string, unknown>>)
+    .map(mapBotMessageRow)
+    .reverse();
+}
+
+export async function appendBotMessages(
+  db: D1Database,
+  tenantId: string,
+  messages: Array<Omit<BotChatMessage, 'id' | 'tenantId' | 'createdAt'> & { createdAt?: string }>
+): Promise<BotChatMessage[]> {
+  await ensureDbReady(db);
+  const baseMs = Date.now();
+  const built: BotChatMessage[] = messages.map((m, idx) => ({
+    id: `bot_${crypto.randomUUID().slice(0, 10)}`,
+    tenantId,
+    role: m.role,
+    channel: m.channel,
+    content: m.content,
+    ...(m.createdByName ? { createdByName: m.createdByName } : {}),
+    createdAt: m.createdAt || new Date(baseMs + idx).toISOString(),
+  }));
+
+  await db.batch([
+    ...built.map((m) => buildInsertBotMessageStatement(db, m)),
+    db
+      .prepare(
+        `DELETE FROM bot_messages WHERE tenant_id = ? AND id NOT IN (
+          SELECT id FROM bot_messages WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 120
+        )`
+      )
+      .bind(tenantId, tenantId),
+  ]);
+
+  return built;
+}
+
+export async function clearBotMessages(
+  db: D1Database,
+  tenantId: string
+): Promise<void> {
+  await ensureDbReady(db);
+  await db
+    .prepare('DELETE FROM bot_messages WHERE tenant_id = ?')
+    .bind(tenantId)
+    .run();
 }
 
 export async function getFullTenantExportData(
@@ -2400,6 +3523,7 @@ export async function getSyncSnapshot(
 
   const version = [
     Number(rawTenant.data_version || 0),
+    tenant.planTier || 'base',
     tenant.subscriptionStatus,
     tenant.whatsappActivated ? 1 : 0,
     tenant.referralBonusMonths,

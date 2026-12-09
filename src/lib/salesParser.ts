@@ -50,7 +50,7 @@ export function inferCategory(productName: string): ProductCategory {
     return 'Snacks';
   }
   if (
-    /(yerba|azucar|azúcar|cafe|café|te|té|leche|pan|facturas|medialuna|fideo|arroz|aceite|harina|sal|suba|carga|pilas)/.test(
+    /(yerba|azucar|azúcar|cafe|café|te|té|leche|pan|facturas|medialuna|fideo|arroz|aceite|harina|sal\b|salame|jam[oó]n|queso|fiambre|mortadela|paleta|bondiola|panceta|sube|carga|pilas)/.test(
       lower
     )
   ) {
@@ -149,15 +149,371 @@ export function extractFiadoCustomer(text: string): {
   return { strippedText: text };
 }
 
+export const SHARED_MEASURE_UNIT =
+  '(?:kilos?|kilogramos?|kg|litros?|lts?|lt|mililitros?|ml|cc|gramos?|grs?|gr|g|docenas?|unidades?|u|botellas?|paquetes?|cajas?|cajones?|bolsas?|sobres?|latas?|frascos?|metros?|m)';
+
+export function roundQty3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Normalizes Argentine/US thousands separators ("2.500", "$1,800", "15,000")
+ * and decimal commas ("2,25", "1,5") safely into dot-decimal numeric tokens.
+ */
+export function normalizeNumericSeparators(rawText: string): string {
+  let text = rawText;
+  // Repeatedly collapse exact 3-digit thousand groups ("1.500", "$1,800", "1.200.000")
+  while (/(\$?\b\d{1,3})[.,](\d{3})(?!\d)/.test(text)) {
+    text = text.replace(/(\$?\b\d{1,3})[.,](\d{3})(?!\d)/g, '$1$2');
+  }
+  // Convert remaining 1-2 decimal commas ("2,25", "1,5") to decimal dots
+  text = text.replace(/(\d),(\d{1,2})(?!\d)/g, '$1.$2');
+  return text;
+}
+
+/**
+ * Merges mixed digit + "mil" / "lucas" spoken phrases after Spanish word-numbers
+ * are converted (e.g., "15 mil" -> "15000", "2 mil 500" -> "2500", "mil 500" -> "1500").
+ */
+export function mergeMixedThousandsTokens(input: string): string {
+  return input
+    .replace(/\b(\d+(?:\.\d+)?)\s+mil(?:\s+([1-9]\d{2}|[1-9]0))?\b/gi, (_, numStr, sub) => {
+      const base = Math.round(Number(numStr) * 1000);
+      const extra = sub ? Number(sub) : 0;
+      return String(base + extra);
+    })
+    .replace(/\bmil\s+([1-9]\d{2}|[1-9]0)\b/gi, (_, sub) => String(1000 + Number(sub)))
+    .replace(/\b(\d+(?:\.\d+)?)\s+lucas?\b/gi, (_, numStr) =>
+      String(Math.round(Number(numStr) * 1000))
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizeFractionalQuantities(input: string): string {
+  let text = input;
+  const num = '(\\d+(?:\\.\\d+)?)';
+  const unit = SHARED_MEASURE_UNIT;
+
+  // Slash fractions: 1/2, 1/4, 3/4.
+  text = text.replace(/\b(\d+)\s*\/\s*(\d+)\b/g, (match, a, b) => {
+    const denominator = Number(b);
+    if (!denominator) return match;
+    return String(roundQty3(Number(a) / denominator));
+  });
+
+  // N unit y M cuartos -> N + M * 0.25 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+(\\d+)\\s+cuartos?\\b`, 'gi'),
+    (_m, n, u, q) => `${roundQty3(Number(n) + Number(q) * 0.25)} ${u}`
+  );
+
+  // N unit y tres cuartos -> N.75 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+tres\\s+cuartos?\\b`, 'gi'),
+    (_m, n, u) => `${roundQty3(Number(n) + 0.75)} ${u}`
+  );
+
+  // N unit y cuarto -> N.25 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+cuartos?\\b`, 'gi'),
+    (_m, n, u) => `${roundQty3(Number(n) + 0.25)} ${u}`
+  );
+
+  // N unit y medio/media -> N.5 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+(${unit})\\s+y\\s+(?:medio|media)\\b`, 'gi'),
+    (_m, n, u) => `${roundQty3(Number(n) + 0.5)} ${u}`
+  );
+
+  // N y medio/media unit -> N.5 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+y\\s+(?:medio|media)\\s+(${unit})\\b`, 'gi'),
+    (_m, n, u) => `${roundQty3(Number(n) + 0.5)} ${u}`
+  );
+
+  // N cuartos de unit -> N * 0.25 unit
+  text = text.replace(
+    new RegExp(`\\b${num}\\s+cuartos?\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
+    (_m, n, u) => `${roundQty3(Number(n) * 0.25)} ${u}`
+  );
+
+  // tres cuartos de unit -> 0.75 unit
+  text = text.replace(
+    new RegExp(`\\btres\\s+cuartos?\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
+    (_m, u) => `0.75 ${u}`
+  );
+
+  // un/medio cuarto de unit -> 0.25 unit
+  text = text.replace(
+    new RegExp(`\\b(?:un|una|1|medio|media)\\s+cuarto\\s+(?:de\\s+)?(${unit})\\b`, 'gi'),
+    (_m, u) => `0.25 ${u}`
+  );
+
+  // unit y medio/media (without explicit number) -> 1.5 unit
+  text = text.replace(
+    new RegExp(`\\b(${unit})\\s+y\\s+(?:medio|media)\\b`, 'gi'),
+    (_m, u) => `1.5 ${u}`
+  );
+
+  // medio/media unit -> 0.5 unit
+  text = text.replace(
+    new RegExp(`\\b(?:medio|media)\\s+(${unit})\\b`, 'gi'),
+    (_m, u) => `0.5 ${u}`
+  );
+
+  return text;
+}
+
+export interface WeightAndPriceExtraction {
+  quantity: number;
+  unitPrice: number;
+  productBody: string;
+}
+
+/**
+ * Extracts quantity, weighed gram/kilo expressions ("700 gramos de salame a 5600",
+ * "un kilo y medio de pan", "salame 700 gramos 5600"), and price robustly from a
+ * normalized sale/fiado segment.
+ */
+export function extractWeightedSaleFields(
+  workingSegment: string,
+  options: { allowPriceMatch?: boolean; envaseRatios?: { cajon: number; pack: number; docena: number } } = {}
+): WeightAndPriceExtraction {
+  const allowPriceMatch = options.allowPriceMatch ?? true;
+  const ratios = options.envaseRatios ?? { cajon: 12, pack: 6, docena: 12 };
+
+  let body = workingSegment.trim();
+  let quantity = 1;
+  let weightKind: 'gram' | 'kilo' | null = null;
+  let gramAmount = 0;
+  let weightLabelSuffix = '';
+
+  const perKiloRate = /\b(?:el\s+kilo|el\s+kg|por\s+kilo|cada\s+kilo|por\s+kg|x\s*kg)\b/i.test(body);
+  const per100gRate = /\b(?:los\s+100|cada\s+100)\b/i.test(body);
+  const perUnitExplicit = /\b(?:cada\s+un[ao]|c\/u|cu)\b/i.test(body) || perKiloRate;
+  const explicitTotalPhrase =
+    /\b(?:en\s+total|por\s+todo|total)\b/i.test(body) ||
+    /\bpor\s+\$?\s*\d+(?:\.\d+)?(?:\s*(?:pesos|ars))?\b/i.test(body);
+
+  // 1a. Pack/box quantity at start: "2 pack de cerveza"
+  const qtyPackMatch = body.match(
+    /^(\d+(?:\.\d+)?)\s+(pack|six|caj[oó]n(?:es)?|docenas?)\s+(?:de\s+)?(.+)$/i
+  );
+  // 1b. Leading gram expression: "700 gramos de salame ..."
+  const leadingGramMatch = !qtyPackMatch
+    ? body.match(/^(\d+(?:\.\d+)?)\s*(gramos?|grs?|gr|g)\b\s*(?:de\s+)?(.+)$/i)
+    : null;
+  // 1c. Leading kg expression: "1.5 kilo de pan ..." / "0.5 kg de queso ..."
+  const leadingKgMatch = !qtyPackMatch && !leadingGramMatch
+    ? body.match(/^(\d+(?:\.\d+)?)\s*(kilos?|kilogramos?|kg)\b\s*(?:de\s+)?(.+)$/i)
+    : null;
+  // 1d. Explicit count words: "2 unidades de alfajor" -> qty 2, "alfajor"
+  // Packaging nouns like "paquete de Lays" or "botella de agua" stay part of productName.
+  const leadingUnitMatch = !qtyPackMatch && !leadingGramMatch && !leadingKgMatch
+    ? body.match(/^(\d+(?:\.\d+)?)\s*(?:unidades?|u)\s+(?:de\s+)?(.+)$/i)
+    : null;
+  const leadingSimpleMatch = !qtyPackMatch && !leadingGramMatch && !leadingKgMatch && !leadingUnitMatch
+    ? body.match(/^(\d+(?:\.\d+)?)\s+(.+)$/)
+    : null;
+
+  if (qtyPackMatch) {
+    const baseQty = Math.max(0.001, Number(qtyPackMatch[1]));
+    const unitWord = qtyPackMatch[2].toLowerCase();
+    const ratioKey =
+      unitWord.startsWith('pack') || unitWord === 'six'
+        ? 'pack'
+        : unitWord.startsWith('doc')
+        ? 'docena'
+        : 'cajon';
+    const unitsPerPack = ratios[ratioKey] || 1;
+    quantity = roundQty3(baseQty);
+    body = `${qtyPackMatch[2]} de ${qtyPackMatch[3]} (x${unitsPerPack} u.)`;
+  } else if (leadingGramMatch) {
+    const gVal = Number(leadingGramMatch[1]);
+    if (gVal > 0 && gVal <= 50_000) {
+      weightKind = 'gram';
+      gramAmount = gVal;
+      if (perKiloRate) {
+        quantity = roundQty3(gVal / 1000);
+        weightLabelSuffix = ' (kg)';
+      } else {
+        quantity = 1;
+        weightLabelSuffix = ` (${gVal} g)`;
+      }
+      body = leadingGramMatch[3].trim();
+    }
+  } else if (leadingKgMatch) {
+    const kgVal = Number(leadingKgMatch[1]);
+    if (kgVal > 0 && kgVal <= 1000) {
+      weightKind = 'kilo';
+      quantity = roundQty3(kgVal);
+      body = leadingKgMatch[3].trim();
+    }
+  } else if (leadingUnitMatch) {
+    const candidateQty = Number(leadingUnitMatch[1]);
+    if (candidateQty > 0 && candidateQty <= 10_000) {
+      quantity = roundQty3(candidateQty);
+      body = leadingUnitMatch[2].trim();
+    }
+  } else if (leadingSimpleMatch) {
+    const firstWordAfter = leadingSimpleMatch[2].split(/\s+/)[0]?.toLowerCase() || '';
+    const isLeadingPriceBeforePreposition = /^(?:pesos|ars|de|en|para)$/i.test(firstWordAfter);
+    const candidateQty = Number(leadingSimpleMatch[1]);
+    if (!isLeadingPriceBeforePreposition && candidateQty > 0 && candidateQty <= 200) {
+      quantity = roundQty3(candidateQty);
+      body = leadingSimpleMatch[2].trim();
+    }
+  }
+
+  // Also detect middle/trailing grams: "salame 700 gramos a 5600" or "jamón 250 gr"
+  if (!weightKind) {
+    const inlineGramMatch = body.match(/\b(\d+(?:\.\d+)?)\s*(gramos?|grs?|gr)\b/i);
+    if (inlineGramMatch) {
+      const gVal = Number(inlineGramMatch[1]);
+      if (gVal > 0 && gVal <= 50_000) {
+        weightKind = 'gram';
+        gramAmount = gVal;
+        if (perKiloRate) {
+          quantity = roundQty3(gVal / 1000);
+          weightLabelSuffix = ' (kg)';
+        } else {
+          quantity = 1;
+          weightLabelSuffix = ` (${gVal} g)`;
+        }
+        body = body.replace(inlineGramMatch[0], ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+
+  // Detect middle/trailing explicit kilo weight when not preceded by "de ": "pan 1.5 kilo 3000"
+  if (!weightKind && quantity === 1) {
+    const inlineKgMatch = body.match(/(?<!\bde\s)\b(\d+(?:\.\d+)?)\s*(kilos?|kilogramos?|kg)\b/i);
+    if (inlineKgMatch) {
+      const kgVal = Number(inlineKgMatch[1]);
+      if (kgVal > 0 && kgVal <= 1000) {
+        weightKind = 'kilo';
+        quantity = roundQty3(kgVal);
+        body = body.replace(inlineKgMatch[0], ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+
+  // Protect remaining size specs like "500ml", "2.25 litros", "500 gr" before price extraction
+  const sizeProtected = body.replace(
+    /\b(\d+(?:\.\d+)?)\s*(ml|cc|l|lt|lts|litros?|gramos?|grs?|gr|kg|kilos?|kilogramos?)\b/gi,
+    '$1$2'
+  );
+
+  // Extract price robustly across multiple real-world orderings
+  let rawPrice = 0;
+  let productBody = sizeProtected;
+
+  if (allowPriceMatch) {
+    const explicitCandidates: Array<{ match: RegExpMatchArray; val: number; replaceFull: boolean }> = [];
+
+    const tryPattern = (rx: RegExp, replaceFull = true) => {
+      const m = sizeProtected.match(rx);
+      if (m?.[1]) {
+        const v = Number(m[1]);
+        if (Number.isFinite(v) && v >= 10) {
+          explicitCandidates.push({ match: m, val: v, replaceFull });
+        }
+      }
+    };
+
+    // Priority 1: currency signs / explicit pesos / explicit pricing verbs & connectors
+    tryPattern(/\$\s*(\d+(?:\.\d+)?)\s*(?:pesos|ars)?/i, true);
+    tryPattern(/(\d+(?:\.\d+)?)\s*\$/i, true);
+    tryPattern(/(\d+(?:\.\d+)?)\s*(?:pesos|ars)\b/i, true);
+    tryPattern(
+      /(?:\ba\b|\bpor\b|\bsale\b|\bsalen\b|\bcuesta\b|\bcuestan\b|\bvale\b|\bvalen\b|\bson\b|\bfueron\b)\s*\$?\s*(\d+(?:\.\d+)?)\b/i,
+      true
+    );
+    tryPattern(/^(\d{2,7}(?:\.\d+)?)\s+(?:de|en|para)\s+.+$/i, false);
+
+    if (explicitCandidates.length > 0) {
+      const picked = explicitCandidates[0];
+      rawPrice = picked.val;
+      productBody = picked.replaceFull
+        ? sizeProtected.replace(picked.match[0], ' ')
+        : sizeProtected.replace(picked.match[1], ' ');
+    } else {
+      // Priority 2: any standalone number >= 10 NOT preceded by "de " (avoids "Coca de 500" = $500)
+      const allNums = [...sizeProtected.matchAll(/\b(\d+(?:\.\d+)?)\b/g)];
+      const filteredNums = allNums.filter((m) => {
+        const val = Number(m[1]);
+        if (!Number.isFinite(val) || val < 10) return false;
+        const idx = m.index ?? 0;
+        const before = sizeProtected.slice(Math.max(0, idx - 6), idx);
+        if (/\bde\s+$/i.test(before)) return false;
+        return true;
+      });
+      if (filteredNums.length > 0) {
+        const last = filteredNums[filteredNums.length - 1];
+        rawPrice = Number(last[1]);
+        const idx = last.index ?? 0;
+        productBody =
+          sizeProtected.slice(0, idx) + ' ' + sizeProtected.slice(idx + last[0].length);
+      }
+    }
+  }
+
+  let unitPrice = rawPrice;
+  if (rawPrice > 0) {
+    if (weightKind === 'gram') {
+      if (per100gRate && gramAmount > 0) {
+        unitPrice = Math.round((gramAmount / 100) * rawPrice * 100) / 100;
+      } else {
+        // Both "700g a 5600" (quantity=1, total=5600) and "700g a 8000 el kilo" (quantity=0.7, unitPrice=8000, total=5600) work directly!
+        unitPrice = rawPrice;
+      }
+    } else if (
+      weightKind === 'kilo' &&
+      quantity > 0 &&
+      !perUnitExplicit &&
+      (explicitTotalPhrase || !Number.isInteger(quantity))
+    ) {
+      // Fractional weights like "un kilo y medio de pan 3000" or "por 3000" represent the weighed total at the scale
+      unitPrice = Math.round((rawPrice / quantity) * 100) / 100;
+    } else if (explicitTotalPhrase && !perUnitExplicit && quantity > 1) {
+      unitPrice = Math.round((rawPrice / quantity) * 100) / 100;
+    }
+  }
+
+  // Strip lingering pricing rate phrases ("el kilo", "por kilo", "cada 100") cleanly from product text
+  productBody = productBody
+    .replace(/\b(?:el\s+kilo|el\s+kg|por\s+kilo|cada\s+kilo|por\s+kg|los\s+100(?:\s+grs?|\s+gramos?)?|cada\s+100(?:\s+grs?|\s+gramos?)?)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (weightLabelSuffix) {
+    const cleanBase = productBody.replace(/^\s*(?:de|del|un|una)\s+/i, '').trim() || 'Producto por peso';
+    productBody = `${cleanBase}${weightLabelSuffix}`;
+  } else if (weightKind === 'kilo' && productBody && !/\(\s*kg\s*\)/i.test(productBody)) {
+    const cleanBase = productBody.replace(/^\s*(?:de|del|un|una)\s+/i, '').trim();
+    if (cleanBase && !perKiloRate && !/\bkg\b|\bkilo/i.test(cleanBase)) {
+      productBody = cleanBase;
+    }
+  }
+
+  return {
+    quantity,
+    unitPrice,
+    productBody,
+  };
+}
+
 function cleanProductTitle(raw: string): string {
   const stripped = raw
     .replace(/\b(?:en\s+)?efectivo\b/gi, '')
-    .replace(/\b(?:con\s+|por\s+)?mercado\s*pago\b/gi, '')
-    .replace(/\b(?:por\s+|con\s+)?transferencia\b/gi, '')
-    .replace(/\b(?:con\s+)?tarjeta(?:\s+de\s+(?:debito|débito|credito|crédito))?\b/gi, '')
+    .replace(/\b(?:con\s+|por\s+|en\s+)?mercado\s*pago\b/gi, '')
+    .replace(/\b(?:por\s+|con\s+|en\s+)?transferencia\b/gi, '')
+    .replace(/\b(?:con\s+|en\s+|por\s+)?tarjeta(?:\s+de\s+(?:debito|débito|credito|crédito))?\b/gi, '')
+    .replace(/\b(?:con\s+|en\s+|por\s+)?qr\b/gi, '')
     .replace(/\b(?:debito|débito|credito|crédito|fiado|fiao|cuenta\s*corriente|anotado)\b/gi, '')
     .replace(
-      /(?:^|\s)(vendi|vendí|anota|anotá|anotame|registra|registrá|cobré|cobre|cargo|cargá|me llev[oó]|pag[oó]|pagu[eé]|pague|gast[eé]|gaste|saqu[eé]\s+de\s+caja|saque\s+de\s+caja|retiro\s+de\s+caja|egreso|se llev[oó]|fueron|son)(?=$|\s|[.,;])/gi,
+      /(?:^|\s)(vendi|vendí|anota|anotá|anotame|registra|registrá|cobré|cobre|cargo|cargá|me llev[oó]|pag[oó]|pagu[eé]|pague|gast[eé]|gaste|saqu[eé]\s+de\s+caja|saque\s+de\s+caja|retiro\s+de\s+caja|egreso|se llev[oó]|fueron|son|sale|salen|cuesta|cuestan|vale|valen)(?=$|\s|[.,;])/gi,
       ' '
     )
     .replace(/\b(cada\s+un[ao]|c\/u|cu|pesos|ars|por\s+el\s+total|en\s+total|total)\b/gi, '')
@@ -173,15 +529,14 @@ function cleanProductTitle(raw: string): string {
 
 function normalizeNumberTokens(input: string): string {
   // Preserve "cada una" / "cada uno" before number-word conversion
-  let out = input
-    .replace(/\bcada\s+un[ao]\b/gi, 'c/u')
-    .replace(/\$?\b(\d{1,3})\.(\d{3})\b/g, '$1$2');
+  let out = normalizeNumericSeparators(input).replace(/\bcada\s+un[ao]\b/gi, 'c/u');
   // Replace number words when standing as tokens
   out = out.replace(
     /\b(un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|quince|veinte)\b/gi,
     (match) => String(NUMBER_WORDS[match.toLowerCase()] ?? match)
   );
-  return out;
+  out = mergeMixedThousandsTokens(out);
+  return normalizeFractionalQuantities(out);
 }
 
 function parseEnvaseSegment(
@@ -295,7 +650,6 @@ export function parseSaleTranscript(
         ? segmentFiado.customerName || globalFiado.customerName
         : undefined;
 
-    // Extract quantity if leading or after filler verb: e.g. "vendi 2 cocas 500ml a 1800"
     const withoutLeadVerbs = workingSegment
       .replace(
         /^\s*(?:vendi|vendí|anota|anotá|anotame|registra|registrá|cobré|cobre|cargo|cargá|pagu[eé]|pague|gast[eé]|gaste|saqu[eé]\s+de\s+caja|saque\s+de\s+caja|retiro\s+de\s+caja|por|de)\s+/i,
@@ -304,71 +658,22 @@ export function parseSaleTranscript(
       .trim();
 
     let quantity = 1;
-    let body = withoutLeadVerbs;
+    let unitPrice = 0;
+    let productChunk = withoutLeadVerbs;
 
-    // For expenses like "pagué 15000 de hielo", do NOT treat 15000 as quantity!
-    const qtyMatch = !isSegmentExpense
-      ? withoutLeadVerbs.match(/^(\d+(?:[.,]\d+)?)\s+(.+)$/)
-      : null;
-    if (qtyMatch) {
-      const parsedQty = Number.parseFloat(qtyMatch[1].replace(',', '.'));
-      if (parsedQty > 0 && parsedQty <= 10_000) {
-        quantity = Math.round(parsedQty * 1000) / 1000;
-        body = qtyMatch[2].replace(
-          /^(?:kilos?|kilogramos?|kg|litros?|lts?|lt|mililitros?|ml|cc|gramos?|grs?|gr)\s+(?:de\s+)?/i,
-          ''
-        );
-      }
-    }
-
-    // Look for price pattern at end or after "a" / "$" / "por"
-    const bodyWithoutUnits = body.replace(
-      /\b\d+(?:[.,]\d+)?\s*(?:ml|cc|l|lt|lts|litro|litros|g|gr|grs|kg)\b/gi,
-      (m) => m.replace(/\s+/g, '')
-    );
-
-    const pricePatterns = [
-      /(?:\ba\b|\bpor\b|\$)\s*(\d+(?:[.,]\d+)?)\s*(?:pesos|ars|cada\s+un[ao]|c\/u)?/i,
-      /^(\d{2,7})\s+(?:de|en|para)\s+.+$/i,
-      /\s(\d{2,7})\s*(?:pesos|ars|cada\s+un[ao]|c\/u|en\s+total|total)?\s*(?:efectivo|mercado\s*pago|transferencia|tarjeta|fiado)?$/i,
-    ];
-
-    let rawPrice: number | null = null;
-    const isExplicitTotal = /\b(en\s+total|por\s+todo|total)\b/i.test(workingSegment);
-    const isExplicitPerUnit = /\b(cada\s+un[ao]|c\/u|cu)\b/i.test(workingSegment);
-    let productChunk = bodyWithoutUnits;
-
-    for (let pIdx = 0; pIdx < pricePatterns.length; pIdx++) {
-      const pattern = pricePatterns[pIdx];
-      const m = bodyWithoutUnits.match(pattern);
-      if (m && m[1]) {
-        const candidate = Number.parseFloat(m[1].replace(',', '.'));
-        if (!Number.isNaN(candidate) && candidate >= 10) {
-          rawPrice = candidate;
-          if (pIdx === 1) {
-            productChunk = bodyWithoutUnits.replace(m[1], ' ').trim();
-          } else {
-            productChunk = bodyWithoutUnits.replace(m[0], ' ').trim();
-          }
-          break;
-        }
-      }
-    }
-
-    if (rawPrice === null) {
-      const nums = [...bodyWithoutUnits.matchAll(/(?:^|\s)(\d{2,7})(?=\s|$)/g)];
-      if (nums.length > 0) {
-        const lastMatch = nums[nums.length - 1];
-        rawPrice = Number.parseFloat(lastMatch[1]);
-        productChunk = bodyWithoutUnits.replace(lastMatch[0], ' ').trim();
-      } else {
-        rawPrice = 0;
-      }
-    }
-
-    let unitPrice = rawPrice;
-    if (isExplicitTotal && !isExplicitPerUnit && quantity > 1 && rawPrice > 0) {
-      unitPrice = Math.round((rawPrice / quantity) * 100) / 100;
+    if (isSegmentExpense) {
+      const nums = [...withoutLeadVerbs.matchAll(/\b(\d+(?:\.\d+)?)\b/g)]
+        .map((m) => Number(m[1]))
+        .filter((n) => !Number.isNaN(n) && n >= 10);
+      unitPrice = nums.length > 0 ? nums[nums.length - 1] : 0;
+      productChunk = withoutLeadVerbs
+        .replace(unitPrice > 0 ? new RegExp(`\\b${unitPrice}\\b`, 'g') : /$^/, ' ')
+        .trim();
+    } else {
+      const extracted = extractWeightedSaleFields(withoutLeadVerbs);
+      quantity = extracted.quantity;
+      unitPrice = extracted.unitPrice;
+      productChunk = extracted.productBody;
     }
 
     // If global fiado had "a Juan" at the end of an earlier/last segment, strip it if still present

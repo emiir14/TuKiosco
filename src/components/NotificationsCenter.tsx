@@ -2,13 +2,17 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
+  BellRing,
   Check,
   CheckCheck,
   PackageMinus,
   ShoppingBag,
   Users,
+  Volume2,
+  VolumeX,
   Wallet,
 } from 'lucide-react';
+import type { BrowserNotificationPermissionState } from '../lib/notificationAlerts';
 import {
   countUnreadNotifications,
   filterNotifications,
@@ -34,7 +38,16 @@ function CategoryIcon({ category }: { category: NotificationCategory }) {
   }
 }
 
-interface NotificationBellPopoverProps {
+export interface NotificationAlertControlsProps {
+  soundEnabled: boolean;
+  onToggleSound: () => void;
+  browserAlertsEnabled: boolean;
+  browserPermission: BrowserNotificationPermissionState;
+  onEnableOrToggleBrowserAlerts: () => void;
+  onTestAlert: () => void;
+}
+
+interface NotificationBellPopoverProps extends NotificationAlertControlsProps {
   notifications: AppNotification[];
   nowMs?: number;
   onMarkRead: (id: string) => void;
@@ -48,6 +61,12 @@ export function NotificationBellPopover({
   onMarkRead,
   onMarkAllRead,
   onNavigateTab,
+  soundEnabled,
+  onToggleSound,
+  browserAlertsEnabled,
+  browserPermission,
+  onEnableOrToggleBrowserAlerts,
+  onTestAlert,
 }: NotificationBellPopoverProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -72,6 +91,7 @@ export function NotificationBellPopover({
   }, [open]);
 
   const previewItems = notifications.slice(0, 6);
+  const browserActive = browserPermission === 'granted' && browserAlertsEnabled;
 
   return (
     <div ref={containerRef} className="relative">
@@ -106,19 +126,70 @@ export function NotificationBellPopover({
                 </Badge>
               )}
             </div>
-            {unreadCount > 0 && (
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={onMarkAllRead}
-                className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                onClick={onToggleSound}
+                aria-label={soundEnabled ? 'Silenciar sonido de alertas' : 'Activar sonido de alertas'}
+                title={soundEnabled ? 'Sonido activado (tocar para silenciar)' : 'Sonido silenciado (tocar para activar)'}
+                className={`inline-flex h-7 w-7 items-center justify-center rounded-md border text-xs transition-colors ${
+                  soundEnabled
+                    ? 'border-primary/35 bg-primary/10 text-primary'
+                    : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                }`}
               >
-                <CheckCheck className="h-3.5 w-3.5" />
-                <span>Marcar todo leído</span>
+                {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
               </button>
-            )}
+              {unreadCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onMarkAllRead}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  <span>Leídas</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="max-h-80 overflow-y-auto divide-y divide-border/70">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/30 px-4 py-2 text-[0.6875rem]">
+            {browserPermission === 'unsupported' ? (
+              <span className="text-muted-foreground">
+                Emergentes en pantalla y vibración/sonido activos.
+              </span>
+            ) : browserPermission === 'denied' ? (
+              <span className="text-amber-600 dark:text-amber-400">
+                Avisos del navegador bloqueados en este sitio (solo en pantalla + sonido).
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={onEnableOrToggleBrowserAlerts}
+                className={`inline-flex items-center gap-1.5 font-medium transition-colors ${
+                  browserActive ? 'text-primary' : 'text-foreground hover:text-primary'
+                }`}
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                <span>
+                  {browserPermission === 'default'
+                    ? 'Activar avisos del navegador'
+                    : browserActive
+                      ? 'Avisos del navegador activos'
+                      : 'Avisos del navegador pausados'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onTestAlert}
+              className="font-semibold text-primary underline-offset-2 hover:underline"
+            >
+              Probar alerta
+            </button>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto divide-y divide-border/70">
             {previewItems.length === 0 ? (
               <div className="py-10 text-center text-xs text-muted-foreground">
                 Todavía no hay notificaciones nuevas en tu caja.
@@ -182,7 +253,7 @@ export function NotificationBellPopover({
   );
 }
 
-interface NotificationsPageProps {
+interface NotificationsPageProps extends NotificationAlertControlsProps {
   notifications: AppNotification[];
   nowMs?: number;
   onMarkRead: (id: string) => void;
@@ -196,10 +267,17 @@ export function NotificationsPage({
   onMarkRead,
   onMarkAllRead,
   onNavigateTab,
+  soundEnabled,
+  onToggleSound,
+  browserAlertsEnabled,
+  browserPermission,
+  onEnableOrToggleBrowserAlerts,
+  onTestAlert,
 }: NotificationsPageProps) {
   const [filterTab, setFilterTab] = useState<'all' | 'unread' | 'read'>('all');
   const unreadCount = countUnreadNotifications(notifications);
   const visibleItems = filterNotifications(notifications, filterTab);
+  const browserActive = browserPermission === 'granted' && browserAlertsEnabled;
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
@@ -209,7 +287,7 @@ export function NotificationsPage({
             Centro de notificaciones en tiempo real
           </h2>
           <p className="text-xs text-muted-foreground">
-            Cada venta dictada, gasto de proveedor, fiado o devolución aparece acá al instante.
+            Cada venta dictada, gasto de proveedor, fiado o alerta de stock aparece con aviso emergente y sonido.
           </p>
         </div>
 
@@ -220,6 +298,65 @@ export function NotificationsPage({
           </Button>
         )}
       </div>
+
+      {/* Sound & Emergent Browser/Mobile Alert Controls */}
+      <Card className="p-3.5 sm:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <p className="text-xs font-semibold text-foreground sm:text-sm">
+              Alertas emergentes y sonido (celular y navegador)
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {browserPermission === 'denied'
+                ? 'Tenés bloqueado el permiso del navegador en la barra de dirección; igual recibís tarjetas emergentes y sonido dentro del panel.'
+                : browserPermission === 'unsupported'
+                  ? 'Este navegador móvil o vista embebida usa tarjetas emergentes integradas + timbre suave.'
+                  : browserActive
+                    ? 'Activados en pantalla, con sonido suave y avisos del navegador cuando estás en otra pestaña.'
+                    : 'Activá los avisos del navegador para recibir alertas incluso si cambiás de pestaña.'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant={soundEnabled ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={onToggleSound}
+            >
+              {soundEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-primary" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" />
+              )}
+              <span>{soundEnabled ? 'Sonido activo' : 'Sonido apagado'}</span>
+            </Button>
+
+            {browserPermission !== 'unsupported' && browserPermission !== 'denied' && (
+              <Button
+                type="button"
+                variant={browserActive ? 'secondary' : 'primary'}
+                size="sm"
+                onClick={onEnableOrToggleBrowserAlerts}
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                <span>
+                  {browserPermission === 'default'
+                    ? 'Activar avisos navegador'
+                    : browserActive
+                      ? 'Navegador activo'
+                      : 'Reanudar navegador'}
+                </span>
+              </Button>
+            )}
+
+            <Button type="button" variant="secondary" size="sm" onClick={onTestAlert}>
+              <Bell className="h-3.5 w-3.5" />
+              <span>Probar alerta</span>
+            </Button>
+          </div>
+        </div>
+      </Card>
 
       <CompactFilterBar
         ariaLabel="Filtrar notificaciones por estado"
@@ -242,7 +379,7 @@ export function NotificationsPage({
                 : 'No hay notificaciones en esta vista.'}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Probá cargar una venta o gasto arriba para ver cómo se registra en vivo.
+              Probá cargar una venta o tocar “Probar alerta” arriba para verificar sonido y emergentes.
             </p>
           </div>
         ) : (

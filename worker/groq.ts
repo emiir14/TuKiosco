@@ -11,7 +11,13 @@ import {
   parseVoiceTextToStructuredOperations,
   structuredOpToParsedDraft,
 } from '../src/lib/voicePostprocess';
+import {
+  answerBusinessQuestionLocally,
+  formatAssistantContextForPrompt,
+  type BusinessAssistantContext,
+} from '../src/lib/botAssistant';
 import type {
+  BotChatMessage,
   KioscoVoiceConfig,
   ParsedSaleDraft,
   PaymentMethod,
@@ -337,6 +343,19 @@ export async function transcribeAudioWithGroq(
   return result.text;
 }
 
+function parseGroqNumber(raw: unknown): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw !== 'string') return 0;
+  let cleaned = raw.replace(/[$\s]/g, '').trim();
+  if (!cleaned) return 0;
+  while (/\d[.,]\d{3}(?!\d)/.test(cleaned)) {
+    cleaned = cleaned.replace(/(\d{1,3})[.,](\d{3})(?!\d)/g, '$1$2');
+  }
+  cleaned = cleaned.replace(',', '.');
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 export async function extractStructuredOperations(
   cleanedText: string,
   config: KioscoVoiceConfig = DEFAULT_KIOSCO_VOICE_CONFIG,
@@ -373,7 +392,7 @@ export async function extractStructuredOperations(
           {
             role: 'system',
             content:
-              'Sos un extractor estricto para un kiosco argentino (español rioplatense). Convertí la transcripción normalizada en JSON con clave "operations": array de objetos con { "tipo": "venta"|"fiado"|"cobro_fiado"|"prestamo_envases"|"devolucion_envases"|"pago_proveedor"|"compra"|"gasto", "textoCrudo": string, "productName": string, "category": "Bebidas"|"Golosinas"|"Cigarrillos"|"Snacks"|"Almacén"|"Varios", "quantity": number, "unitPrice": number, "paymentMethod": "Efectivo"|"Mercado Pago"|"Transferencia"|"Tarjeta"|"Fiado"|null (null si no se mencionó), "clienteDictado"?: string, "proveedor"?: string, "comprobante"?: string, "envaseTipo"?: string, "confianza": number (0..1), "faltantes": string[] }. REGLAS DURAS: 1) Nunca inventes precios, montos, cantidades ni nombres de clientes que no estén dichos; si falta el monto o el cliente, poné 0 y agregá "monto" o "cliente" en "faltantes" con confianza < 0.7. 2) Solo los clientes pueden deber envases ("prestamo_envases" o "devolucion_envases"); jamás crees deudas de envases a proveedores. 3) Conservá literal el nombre dictado del cliente en "clienteDictado". 4) "cobro_fiado" es cuando un cliente paga parcial o totalmente su fiado. 5) "pago_proveedor" admite comprobante (Factura/Remito) en "comprobante" y nombre en "proveedor". 6) "compra" es recepción de mercadería con remito. 7) "gasto" es gasto suelto de caja. 8) Si la transcripción NO menciona explícitamente el medio de pago, poné "paymentMethod": null; nunca asumas "Efectivo". No agregues "medioPago" a "faltantes".',
+              'Sos un extractor estricto para un kiosco/despensa argentino (español rioplatense). Convertí la transcripción normalizada en JSON con clave "operations": array de objetos con { "tipo": "venta"|"fiado"|"cobro_fiado"|"prestamo_envases"|"devolucion_envases"|"pago_proveedor"|"compra"|"gasto", "textoCrudo": string, "productName": string, "category": "Bebidas"|"Golosinas"|"Cigarrillos"|"Snacks"|"Almacén"|"Varios", "quantity": number, "unitPrice": number, "paymentMethod": "Efectivo"|"Mercado Pago"|"Transferencia"|"Tarjeta"|"Fiado"|null (null si no se mencionó), "clienteDictado"?: string, "proveedor"?: string, "comprobante"?: string, "envaseTipo"?: string, "confianza": number (0..1), "faltantes": string[] }. REGLAS DURAS: 1) Nunca inventes precios, montos, cantidades ni nombres de clientes que no estén dichos; si falta el monto o el cliente, poné 0 y agregá "monto" o "cliente" en "faltantes" con confianza < 0.7. Si se dice un precio/monto como "1800", "1.800", "$2500", SIEMPRE devolvé "unitPrice" numérico sin símbolo ni separador de miles. 2) Productos por peso (fiambre, queso, pan): para gramos ("700 gramos de salame a 5600"), NUNCA pongas quantity=700; poné quantity=1, productName="Salame (700 g)" y unitPrice=5600 (salvo que diga "el kilo", donde quantity=0.7 y unitPrice=precio por kilo). Para kilos fraccionarios ("1.5 kilo de pan a 2000 el kilo" -> quantity=1.5, unitPrice=2000; "1.5 kilo de pan por 3000" -> quantity=1.5, unitPrice=2000). 3) Solo los clientes pueden deber envases ("prestamo_envases" o "devolucion_envases"); jamás crees deudas de envases a proveedores. 4) Conservá literal el nombre dictado del cliente en "clienteDictado". 5) "cobro_fiado" es cuando un cliente paga parcial o totalmente su fiado. 6) "pago_proveedor" admite comprobante (Factura/Remito) en "comprobante" y nombre en "proveedor". 7) "compra" es recepción de mercadería con remito. 8) "gasto" es gasto suelto de caja. 9) Si la transcripción NO menciona explícitamente el medio de pago, poné "paymentMethod": null; nunca asumas "Efectivo". No agregues "medioPago" a "faltantes".',
           },
           {
             role: 'user',
@@ -422,11 +441,12 @@ export async function extractStructuredOperations(
         )
           ? (op.tipo as VoiceOperationType)
           : 'venta';
-        const productName = String(op.productName || op.textoCrudo || 'Operación').trim();
+        let productName = String(op.productName || op.textoCrudo || 'Operación').trim();
         const category = VALID_CATEGORIES.includes(op.category as ProductCategory)
           ? (op.category as ProductCategory)
           : inferCategory(productName);
         const configDefaultPayment = config.defaultPaymentMethod || 'Efectivo';
+        const rawTextoCrudo = String(op.textoCrudo || deterministic.cleanedText).trim();
         const explicitPayment = detectExplicitPaymentMethod(
           op.textoCrudo || deterministic.cleanedText
         );
@@ -449,19 +469,43 @@ export async function extractStructuredOperations(
           paymentMethod = configDefaultPayment;
           paymentMethodInferred = true;
         }
-        const rawQuantity = Number(op.quantity);
-        const quantity = Number.isFinite(rawQuantity) && rawQuantity > 0
+        const rawQuantity = parseGroqNumber(op.quantity);
+        let quantity = Number.isFinite(rawQuantity) && rawQuantity > 0
           ? Math.round(rawQuantity * 1000) / 1000
           : 1;
-        const unitPrice =
+        const parsedUnit = parseGroqNumber(op.unitPrice);
+        const parsedTotal = parseGroqNumber(op.totalAmount);
+        let unitPrice =
           tipo === 'prestamo_envases' || tipo === 'devolucion_envases'
             ? 0
-            : Math.max(0, Number(op.unitPrice) || 0);
-        const faltantes = Array.isArray(op.faltantes)
+            : Math.max(
+                0,
+                parsedUnit > 0
+                  ? parsedUnit
+                  : parsedTotal > 0 && quantity > 0
+                  ? Math.round((parsedTotal / quantity) * 100) / 100
+                  : 0
+              );
+
+        // Safety guard: never allow raw gram counts (>= 50g) to multiply a total portion price
+        if (
+          quantity >= 50 &&
+          /\b\d+\s*(?:g|gr|grs|gramos?)\b/i.test(rawTextoCrudo) &&
+          unitPrice >= 100
+        ) {
+          const gramTag = `(${quantity} g)`;
+          if (!productName.toLowerCase().includes(`${quantity}`)) {
+            productName = `${productName} ${gramTag}`;
+          }
+          quantity = 1;
+        }
+
+        let faltantes = Array.isArray(op.faltantes)
           ? op.faltantes.map(String)
           : [];
-        if (
-          unitPrice <= 0 &&
+        if (unitPrice > 0) {
+          faltantes = faltantes.filter((f) => f !== 'monto');
+        } else if (
           tipo !== 'prestamo_envases' &&
           tipo !== 'devolucion_envases' &&
           tipo !== 'compra' &&
@@ -486,7 +530,7 @@ export async function extractStructuredOperations(
         return {
           tempId: `op_${Date.now()}_${idx}`,
           tipo,
-          textoCrudo: String(op.textoCrudo || deterministic.cleanedText).trim(),
+          textoCrudo: rawTextoCrudo,
           productName,
           category,
           quantity,
@@ -516,21 +560,35 @@ export async function extractStructuredOperations(
       };
     }
 
-    // GPT-OSS sometimes drops the price on short single-item phrases like
-    // "alfajor jorgito a 4000 pesos" (quantity/unitPrice = 0). When the local
-    // parser found exactly one operation with a price, trust it instead of
-    // storing a sale with a zero amount.
-    const singleGroqOp = normalized.length === 1 ? normalized[0] : undefined;
-    const singleLocalOp =
-      deterministic.operations.length === 1 ? deterministic.operations[0] : undefined;
-    if (
-      singleGroqOp &&
-      singleGroqOp.unitPrice <= 0 &&
-      singleGroqOp.tipo !== 'prestamo_envases' &&
-      singleGroqOp.tipo !== 'devolucion_envases' &&
-      singleGroqOp.tipo !== 'compra' &&
-      singleLocalOp &&
-      singleLocalOp.unitPrice > 0
+    // Per-item recovery: if GPT-OSS dropped a price that the deterministic parser
+    // extracted reliably for the corresponding item, repair it automatically so
+    // valid dictated prices are never silently lost.
+    if (normalized.length === deterministic.operations.length) {
+      for (let i = 0; i < normalized.length; i++) {
+        const gOp = normalized[i];
+        const lOp = deterministic.operations[i];
+        if (
+          gOp.unitPrice <= 0 &&
+          gOp.tipo !== 'prestamo_envases' &&
+          gOp.tipo !== 'devolucion_envases' &&
+          gOp.tipo !== 'compra' &&
+          lOp.unitPrice > 0
+        ) {
+          gOp.quantity = lOp.quantity;
+          gOp.unitPrice = lOp.unitPrice;
+          gOp.totalAmount = lOp.totalAmount;
+          gOp.faltantes = gOp.faltantes.filter((f) => f !== 'monto');
+          gOp.confianza = Math.max(gOp.confianza, lOp.confianza);
+        }
+      }
+    } else if (
+      normalized.length === 1 &&
+      normalized[0].unitPrice <= 0 &&
+      normalized[0].tipo !== 'prestamo_envases' &&
+      normalized[0].tipo !== 'devolucion_envases' &&
+      normalized[0].tipo !== 'compra' &&
+      deterministic.operations.length === 1 &&
+      deterministic.operations[0].unitPrice > 0
     ) {
       return {
         cleanedText: deterministic.cleanedText,
@@ -581,3 +639,78 @@ export async function parseSalesWithGroqOrLocal(
     engine: 'local_parser',
   };
 }
+
+export async function generateBusinessAssistantReply(params: {
+  question: string;
+  context: BusinessAssistantContext;
+  history?: BotChatMessage[];
+  apiKey?: string;
+}): Promise<{ reply: string; engine: 'groq' | 'local' }> {
+  const cleanQuestion = params.question.trim();
+  const localReply = answerBusinessQuestionLocally(cleanQuestion, params.context);
+  const trimmedKey = params.apiKey?.trim();
+  if (!trimmedKey || !cleanQuestion) {
+    return { reply: localReply, engine: 'local' };
+  }
+
+  try {
+    const recentHistory = (params.history || []).slice(-6).map((m) => ({
+      role: m.role,
+      content: m.content.slice(0, 500),
+    }));
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const response = await fetch(`${GROQ_BASE}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${trimmedKey}`,
+          'Content-Type': 'application/json',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: GROQ_CHAT_MODEL,
+          temperature: 0.2,
+          max_tokens: 320,
+          messages: [
+            {
+              role: 'system',
+              content: [
+                'Sos el asistente comercial inteligente de TuKiosco para un kiosco/despensa argentino. Respondé en español rioplatense claro, directo y amable (voseo).',
+                'Usá EXCLUSIVAMENTE los datos reales del comercio detallados abajo. Nunca inventes cifras, productos ni saldos.',
+                'Respondé en 2 a 4 oraciones cortas como máximo, con montos en formato argentino ($ 1.234).',
+                '',
+                'DATOS ACTUALES DEL COMERCIO:',
+                formatAssistantContextForPrompt(params.context),
+              ].join('\n'),
+            },
+            ...recentHistory,
+            {
+              role: 'user',
+              content: cleanQuestion,
+            },
+          ],
+        }),
+      });
+
+      if (!response.ok) {
+        return { reply: localReply, engine: 'local' };
+      }
+
+      const data = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = data.choices?.[0]?.message?.content?.trim();
+      if (!text) {
+        return { reply: localReply, engine: 'local' };
+      }
+      return { reply: text, engine: 'groq' };
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch {
+    return { reply: localReply, engine: 'local' };
+  }
+}
+

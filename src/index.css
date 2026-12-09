@@ -924,6 +924,70 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  /* Subtle, theme-adaptive icon tints mixed with sidebar foreground for legibility in light/dark and all 10 themes */
+  .sidebar-icon-tone-1 {
+    color: color-mix(in srgb, var(--chart-1) 42%, var(--sidebar-foreground) 58%);
+  }
+  .sidebar-icon-tone-2 {
+    color: color-mix(in srgb, var(--chart-2) 42%, var(--sidebar-foreground) 58%);
+  }
+  .sidebar-icon-tone-3 {
+    color: color-mix(in srgb, var(--chart-3) 42%, var(--sidebar-foreground) 58%);
+  }
+  .sidebar-icon-tone-4 {
+    color: color-mix(in srgb, var(--chart-4) 42%, var(--sidebar-foreground) 58%);
+  }
+  .sidebar-icon-tone-5 {
+    color: color-mix(in srgb, var(--primary) 38%, var(--sidebar-foreground) 62%);
+  }
+}
+
+@layer components {
+  .sidebar-nav-item-idle:hover {
+    background-color: color-mix(in srgb, var(--sidebar-accent) 82%, transparent);
+    box-shadow: 0 2px 6px -1px rgb(0 0 0 / 0.1);
+  }
+
+  .dark .sidebar-nav-item-idle:hover {
+    background-color: color-mix(in srgb, var(--sidebar-accent) 88%, transparent);
+    box-shadow: 0 2px 8px -1px rgb(0 0 0 / 0.45);
+  }
+
+  .sidebar-nav-item-active {
+    background-color: color-mix(in srgb, var(--sidebar-primary) 13%, var(--sidebar-accent) 87%);
+    border-color: color-mix(in srgb, var(--sidebar-primary) 26%, var(--sidebar-border) 74%);
+    color: var(--sidebar-accent-foreground);
+    box-shadow:
+      0 3px 10px -2px rgb(0 0 0 / 0.18),
+      0 1px 4px 0 rgb(0 0 0 / 0.1);
+  }
+
+  .sidebar-nav-item-active:hover {
+    background-color: color-mix(in srgb, var(--sidebar-primary) 18%, var(--sidebar-accent) 82%);
+    border-color: color-mix(in srgb, var(--sidebar-primary) 34%, var(--sidebar-border) 66%);
+    box-shadow:
+      0 6px 14px -2px rgb(0 0 0 / 0.22),
+      0 2px 6px 0 rgb(0 0 0 / 0.13);
+  }
+
+  .dark .sidebar-nav-item-active {
+    background-color: color-mix(in srgb, var(--sidebar-primary) 18%, var(--sidebar-accent) 82%);
+    border-color: color-mix(in srgb, var(--sidebar-primary) 30%, var(--sidebar-border) 70%);
+    box-shadow:
+      0 4px 12px -2px rgb(0 0 0 / 0.58),
+      0 1px 4px 0 rgb(0 0 0 / 0.36),
+      inset 0 1px 0 0 rgb(255 255 255 / 0.08);
+  }
+
+  .dark .sidebar-nav-item-active:hover {
+    background-color: color-mix(in srgb, var(--sidebar-primary) 24%, var(--sidebar-accent) 76%);
+    border-color: color-mix(in srgb, var(--sidebar-primary) 40%, var(--sidebar-border) 60%);
+    box-shadow:
+      0 6px 16px -2px rgb(0 0 0 / 0.68),
+      0 2px 6px 0 rgb(0 0 0 / 0.44),
+      inset 0 1px 0 0 rgb(255 255 255 / 0.12);
+  }
 }
 
 /* Circular reveal transition for theme and dark/light mode changes */

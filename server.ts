@@ -101,9 +101,14 @@ async function startServer() {
     WHATSAPP_ACCESS_TOKEN: process.env.WHATSAPP_ACCESS_TOKEN,
     WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET,
     RESEND_API_KEY: process.env.RESEND_API_KEY,
-    SUPPORT_WHATSAPP_PHONE: process.env.SUPPORT_WHATSAPP_PHONE,
-    SUPPORT_EMAIL: process.env.SUPPORT_EMAIL,
+    SUPPORT_WHATSAPP_PHONE: process.env.SUPPORT_WHATSAPP_PHONE || '5493517887715',
+    SUPPORT_EMAIL: process.env.SUPPORT_EMAIL || 'emirderespaldo@gmail.com',
     APP_URL: process.env.APP_URL,
+    BILLING_BANK_ALIAS: process.env.BILLING_BANK_ALIAS,
+    BILLING_BANK_CBU: process.env.BILLING_BANK_CBU,
+    BILLING_BANK_HOLDER: process.env.BILLING_BANK_HOLDER,
+    BILLING_BANK_NAME: process.env.BILLING_BANK_NAME,
+    BILLING_BANK_CUIT: process.env.BILLING_BANK_CUIT,
   };
 
   const honoListener = getRequestListener((request) =>

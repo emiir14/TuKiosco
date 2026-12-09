@@ -37,6 +37,11 @@
     "APP_URL": "https://tukiosco.dashboardsis.workers.dev",
     "SUPPORT_WHATSAPP_PHONE": "5493517887715",
     "SUPPORT_EMAIL": "emirderespaldo@gmail.com",
+    "BILLING_BANK_ALIAS": "",
+    "BILLING_BANK_CBU": "",
+    "BILLING_BANK_HOLDER": "",
+    "BILLING_BANK_NAME": "",
+    "BILLING_BANK_CUIT": "",
     "CLOUDFLARE_ACCOUNT_ID": "c9b3141135917789810f6064c39c2a15"
   }
 }

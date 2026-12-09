@@ -25,7 +25,7 @@ import {
   type ThemeId,
 } from './lib/themes';
 import { getVerticalByPath } from './lib/verticals';
-import type { AuthSession } from './types';
+import type { AuthSession, BillingCycle, PlanTier } from './types';
 
 const KNOWN_PUBLIC_PATHS = new Set([
   '/',
@@ -52,6 +52,8 @@ export default function App() {
     open: boolean;
     mode: 'register' | 'login';
     referralCode?: string;
+    planTier?: PlanTier;
+    billingCycle?: BillingCycle;
   }>({ open: false, mode: 'login' });
   const [legalModal, setLegalModal] = useState<{
     open: boolean;
@@ -301,7 +303,14 @@ export default function App() {
           darkMode={darkMode}
           onToggleTheme={handleToggleDarkMode}
           onStartDemo={handleStartDemo}
-          onOpenAuth={(mode) => setAuthModal({ open: true, mode })}
+          onOpenAuth={(mode, options) =>
+            setAuthModal({
+              open: true,
+              mode,
+              planTier: options?.planTier,
+              billingCycle: options?.billingCycle,
+            })
+          }
           onNavigate={(to) => navigateTo(to)}
           onNavigateLegal={(tab) => navigateTo(tab === 'terms' ? '/terminos' : '/privacidad')}
         />
@@ -311,6 +320,8 @@ export default function App() {
         open={authModal.open}
         initialMode={authModal.mode}
         initialReferralCode={authModal.referralCode}
+        initialPlanTier={authModal.planTier}
+        initialBillingCycle={authModal.billingCycle}
         onClose={() => setAuthModal({ ...authModal, open: false })}
         onSuccess={(next) => {
           setSession(next);

@@ -1,10 +1,12 @@
 import type {
   AppNotification,
+  BotChatMessage,
   PaymentMethod,
   ProductCategory,
   ReferralRecord,
   SaleItem,
   SaleSource,
+  StockItem,
   TenantInfo,
   TenantProfile,
 } from '../src/types';
@@ -37,6 +39,8 @@ export async function buildDemoSeedData(): Promise<{
   sales: SaleItem[];
   notifications: AppNotification[];
   referrals: ReferralRecord[];
+  stockItems: StockItem[];
+  botMessages: BotChatMessage[];
 }> {
   const now = Date.now();
   const minsAgo = (m: number) => new Date(now - m * 60 * 1000).toISOString();
@@ -48,6 +52,8 @@ export async function buildDemoSeedData(): Promise<{
     whatsappPhone: '+54 9 11 5555-0192',
     webhookToken: 'kv_demo_palermo_2026',
     isDemo: true,
+    planTier: 'stock',
+    billingCycle: 'monthly',
     subscriptionStatus: 'active',
     referralCode: 'ELSOL-1MES',
     referralBonusMonths: 1,
@@ -535,11 +541,155 @@ export async function buildDemoSeedData(): Promise<{
     },
   ];
 
+  const stockItems: StockItem[] = [
+    {
+      id: 'stk-demo-coca-15',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Coca Cola 1.5L',
+      category: 'Bebidas',
+      unit: 'unidad',
+      quantity: 18,
+      minQuantity: 6,
+      salePrice: 2800,
+      costPrice: 1950,
+      aliases: [
+        'coca de litro y medio',
+        'coca litro y medio',
+        'coca cola 1.5l',
+        'coca 1.5',
+        'coca retornable 1.5',
+      ],
+      updatedAt: minsAgo(40),
+      createdAt: minsAgo(60 * 24 * 10),
+    },
+    {
+      id: 'stk-demo-coca-500',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Coca Cola 500ml',
+      category: 'Bebidas',
+      unit: 'unidad',
+      quantity: 24,
+      minQuantity: 8,
+      salePrice: 1800,
+      costPrice: 1180,
+      aliases: ['coca de medio', 'coca chica', 'coca 500'],
+      updatedAt: minsAgo(12),
+      createdAt: minsAgo(60 * 24 * 10),
+    },
+    {
+      id: 'stk-demo-alfajor-jorgito',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Alfajor Jorgito Chocolate',
+      category: 'Golosinas',
+      unit: 'unidad',
+      quantity: 32,
+      minQuantity: 10,
+      salePrice: 950,
+      costPrice: 580,
+      aliases: ['alfajor jorgito', 'jorgito chocolate'],
+      updatedAt: minsAgo(28),
+      createdAt: minsAgo(60 * 24 * 10),
+    },
+    {
+      id: 'stk-demo-marlboro',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Marlboro Box 20',
+      category: 'Cigarrillos',
+      unit: 'unidad',
+      quantity: 11,
+      minQuantity: 6,
+      salePrice: 4300,
+      costPrice: 3650,
+      aliases: ['marlboro box', 'atado marlboro'],
+      updatedAt: minsAgo(44),
+      createdAt: minsAgo(60 * 24 * 10),
+    },
+    {
+      id: 'stk-demo-yerba-playadito',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Yerba Playadito 500g',
+      category: 'Almacén',
+      unit: 'unidad',
+      quantity: 9,
+      minQuantity: 4,
+      salePrice: 3100,
+      costPrice: 2200,
+      aliases: ['yerba playadito', 'playadito medio kilo'],
+      updatedAt: minsAgo(120),
+      createdAt: minsAgo(60 * 24 * 10),
+    },
+    {
+      id: 'stk-demo-speed',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Speed Unlimited Lata 250ml',
+      category: 'Bebidas',
+      unit: 'unidad',
+      quantity: 3,
+      minQuantity: 6,
+      salePrice: 2100,
+      costPrice: 1350,
+      aliases: ['speed lata', 'speed 250', 'energizante speed'],
+      updatedAt: minsAgo(90),
+      createdAt: minsAgo(60 * 24 * 10),
+    },
+    {
+      id: 'stk-demo-salame',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Salame',
+      category: 'Almacén',
+      unit: 'kg',
+      quantity: 4.5,
+      minQuantity: 1.5,
+      salePrice: 8000,
+      costPrice: 5400,
+      aliases: ['salame milan', 'salame picado fino'],
+      updatedAt: minsAgo(180),
+      createdAt: minsAgo(60 * 24 * 7),
+    },
+    {
+      id: 'stk-demo-pan',
+      tenantId: DEMO_TENANT_ID,
+      name: 'Pan',
+      category: 'Almacén',
+      unit: 'kg',
+      quantity: 8,
+      minQuantity: 2,
+      salePrice: 2200,
+      costPrice: 1400,
+      aliases: ['pan frances', 'pan miñon', 'kilo de pan'],
+      updatedAt: minsAgo(180),
+      createdAt: minsAgo(60 * 24 * 7),
+    },
+  ];
+
+  const botMessages: BotChatMessage[] = [
+    {
+      id: 'bot-demo-1',
+      tenantId: DEMO_TENANT_ID,
+      role: 'user',
+      channel: 'web',
+      content: '¿Cuánto stock queda de Coca Cola 1.5L y quién nos debe fiado?',
+      createdByName: 'Carlos Méndez',
+      createdAt: minsAgo(45),
+    },
+    {
+      id: 'bot-demo-2',
+      tenantId: DEMO_TENANT_ID,
+      role: 'assistant',
+      channel: 'web',
+      content:
+        'Tenés 18 unidades de Coca Cola 1.5L en stock (y Speed Lata 250ml está bajo con 3 unidades). En fiados pendientes hay $ 6.700 entre Juan (Taller) con $ 3.600 y Marta (Vecina) con $ 3.100.',
+      createdAt: minsAgo(44),
+    },
+  ];
+
   return {
     tenant: demoTenant,
     profiles: [demoOwner, testUser, demoOperator],
     sales,
     notifications: seedNotifications,
     referrals: seedReferrals,
+    stockItems,
+    botMessages,
   };
 }

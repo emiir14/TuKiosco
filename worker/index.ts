@@ -25,14 +25,20 @@ import {
 } from './authSecurity';
 import {
   activateTenantWhatsappAndReward,
+  adjustStockItem,
+  appendBotMessages,
   checkLoginRateLimit,
+  clearBotMessages,
   clearLoginRateLimit,
   createNotification,
+  createStockItem,
+  bulkImportStockItems,
   createSubProfile,
   createSupportTicket,
   createTenantAndOwner,
   deleteProfileByOwner,
   deleteSaleItem,
+  deleteStockItem,
   DEMO_OPERATOR_ID,
   DEMO_OWNER_ID,
   DEMO_TENANT_ID,
@@ -50,10 +56,12 @@ import {
   getTopProductNamesForTenant,
   getVoiceUsageSummary,
   insertSalesItems,
+  listBotMessages,
   listNotificationsForTenant,
   listSalesForSync,
   listSalesPage,
   listSalesForTenant,
+  listStockForTenant,
   markAllNotificationsRead,
   markNotificationRead,
   recordFailedLoginAttempt,
@@ -68,12 +76,15 @@ import {
   updateKioscoVoiceConfig,
   updateProfileByOwner,
   updateSaleItem,
+  updateStockItem,
+  updateTenantPlanTier,
   updateTenantSubscription,
   type StoredProfile,
   type StoredTenant,
 } from './d1Store';
 import {
   extractStructuredOperations,
+  generateBusinessAssistantReply,
   GroqApiError,
   isGroqConfigured,
   isShortClipPromptEcho,
@@ -104,12 +115,33 @@ import {
   canEditSaleItem,
   isTenantSubscriptionPaused,
 } from '../src/lib/permissions';
+import {
+  BILLING_CYCLES,
+  calculatePlanPricing,
+  formatPlanPriceArs,
+  getBillingCycleOption,
+  getPlanDefinition,
+  hasPlanCapability,
+  normalizeBillingCycle,
+  normalizePlanTier,
+  PLAN_CATALOG,
+} from '../src/lib/plans';
+import {
+  buildBusinessAssistantContext,
+  formatWhatsappOperationReply,
+  isBusinessQuestion,
+} from '../src/lib/botAssistant';
 import type {
+  BankTransferConfig,
+  BillingCycle,
   ParsedSaleDraft,
   PaymentMethod,
+  PlanCapability,
+  PlanTier,
   ProductCategory,
   SaleEntryType,
   SaleSource,
+  StockUnit,
   SubscriptionStatus,
   UsageMetricView,
   UsageOverview,
@@ -807,6 +839,12 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
     const password = typeof body.password === 'string' ? body.password : '';
     const whatsappPhone = clampText(body.whatsappPhone, 40);
     const referralCode = body.referralCode ? clampText(body.referralCode, 32) : undefined;
+    const planTier = normalizePlanTier(
+      typeof body.planTier === 'string' ? body.planTier : 'base'
+    );
+    const billingCycle = normalizeBillingCycle(
+      typeof body.billingCycle === 'string' ? body.billingCycle : 'monthly'
+    );
 
     if (!kioscoName || !ownerName || !email || !password) {
       return c.json(
@@ -830,6 +868,8 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
         password,
         whatsappPhone,
         referralCode,
+        planTier,
+        billingCycle,
       },
       (plainPassword) => hashPasswordWithEnv(c.env, plainPassword)
     );
@@ -1042,6 +1082,575 @@ app.post('/api/tenants/subscription', requireAuth, enforceSameOrigin, async (c) 
     return c.json({ error: 'Comercio no encontrado.' }, 404);
   }
   return c.json({ tenant: updated });
+});
+
+function buildBankTransferConfig(env: WorkerEnv): BankTransferConfig {
+  const alias = env.BILLING_BANK_ALIAS?.trim() || '';
+  const cbu = env.BILLING_BANK_CBU?.trim() || '';
+  const holderName = env.BILLING_BANK_HOLDER?.trim() || '';
+  const bankName = env.BILLING_BANK_NAME?.trim() || '';
+  const cuit = env.BILLING_BANK_CUIT?.trim() || '';
+  const rawWa = env.SUPPORT_WHATSAPP_PHONE?.trim() || '';
+  const digits = rawWa.replace(/\D/g, '');
+  const isPlaceholderWa = !digits || /^549110{8}$/.test(digits);
+  const supportEmail = env.SUPPORT_EMAIL?.trim() || 'emirderespaldo@gmail.com';
+  return {
+    configured: Boolean(alias || cbu),
+    alias,
+    cbu,
+    holderName,
+    bankName,
+    cuit,
+    whatsappDigits: isPlaceholderWa ? '' : digits,
+    supportEmail,
+    acceptsCards: false,
+  };
+}
+
+// --- PLANS & TIERS ---
+app.get('/api/plans', (c) => {
+  return c.json({
+    plans: PLAN_CATALOG,
+    billingCycles: BILLING_CYCLES,
+    bankTransfer: buildBankTransferConfig(c.env),
+  });
+});
+
+app.get('/api/billing/config', (c) => {
+  return c.json({
+    billingCycles: BILLING_CYCLES,
+    bankTransfer: buildBankTransferConfig(c.env),
+  });
+});
+
+app.post('/api/tenants/plan', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  if (auth.role !== 'owner') {
+    return c.json(
+      { error: 'Solo el dueño del comercio puede cambiar el plan.' },
+      403
+    );
+  }
+  const body = await readJsonBody(c);
+  const rawTier = typeof body.planTier === 'string' ? body.planTier : '';
+  if (rawTier !== 'base' && rawTier !== 'asistente' && rawTier !== 'stock') {
+    return c.json({ error: 'Plan seleccionado inválido.' }, 400);
+  }
+  const rawCycle =
+    typeof body.billingCycle === 'string' ? body.billingCycle : undefined;
+  if (
+    rawCycle !== undefined &&
+    rawCycle !== 'monthly' &&
+    rawCycle !== 'semiannual' &&
+    rawCycle !== 'annual'
+  ) {
+    return c.json({ error: 'Período de contratación inválido.' }, 400);
+  }
+  const updated = await updateTenantPlanTier(
+    c.env.DB,
+    auth.tenantId,
+    rawTier as PlanTier,
+    rawCycle as BillingCycle | undefined
+  );
+  if (!updated) {
+    return c.json({ error: 'Comercio no encontrado.' }, 404);
+  }
+  return c.json({ tenant: updated });
+});
+
+app.post('/api/billing/notify-transfer', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  if (auth.role !== 'owner') {
+    return c.json(
+      { error: 'Solo el dueño del comercio puede informar un pago por transferencia.' },
+      403
+    );
+  }
+  const profile = c.get('authProfile');
+  const tenant = c.get('authTenant');
+  const body = await readJsonBody(c);
+  const planTier = normalizePlanTier(
+    typeof body.planTier === 'string' ? body.planTier : tenant.planTier
+  );
+  const billingCycle = normalizeBillingCycle(
+    typeof body.billingCycle === 'string' ? body.billingCycle : tenant.billingCycle
+  );
+  const reference = clampText(body.reference, 200);
+
+  const plan = getPlanDefinition(planTier);
+  const cycleOpt = getBillingCycleOption(billingCycle);
+  const pricing = calculatePlanPricing(plan.priceArs, billingCycle);
+  const totalFormatted = formatPlanPriceArs(pricing.totalArs);
+  const supportEmail =
+    c.env.SUPPORT_EMAIL?.trim() || 'emirderespaldo@gmail.com';
+
+  const summaryLines = [
+    `Plan elegido: ${plan.name}`,
+    `Período: ${cycleOpt.label}${pricing.discountPercent > 0 ? ` (${pricing.discountPercent}% OFF)` : ''}`,
+    `Total a transferir: ${totalFormatted}`,
+    reference ? `Referencia / comprobante: ${reference}` : 'Referencia / comprobante: sin aclarar',
+  ].join('\n');
+
+  const ticket = await createSupportTicket(c.env.DB, {
+    tenantId: tenant.id,
+    tenantName: tenant.name,
+    senderName: profile.fullName,
+    senderEmail: profile.email,
+    subject: `Aviso de transferencia · ${tenant.name} · ${plan.name} (${cycleOpt.shortLabel})`,
+    message: summaryLines,
+  });
+
+  await createNotification(c.env.DB, {
+    tenantId: tenant.id,
+    title: 'Aviso de transferencia enviado',
+    body: `${plan.name} · ${cycleOpt.shortLabel} por ${totalFormatted}. Validamos el comprobante a la brevedad.`,
+    category: 'alert',
+    targetTab: 'plans',
+    amountLabel: totalFormatted,
+  });
+
+  let emailDelivered = false;
+  const resendKey = c.env.RESEND_API_KEY?.trim();
+  if (resendKey) {
+    try {
+      const resendRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: 'TuKiosco Cobros <onboarding@resend.dev>',
+          to: [supportEmail],
+          reply_to: profile.email.includes('@') ? profile.email : undefined,
+          subject: `[Transferencia] ${tenant.name} · ${plan.name} (${cycleOpt.shortLabel}) · ${totalFormatted}`,
+          text: [
+            `Comercio: ${tenant.name}`,
+            `Titular cuenta: ${profile.fullName} (${profile.email})`,
+            `WhatsApp: ${tenant.whatsappPhone}`,
+            '',
+            summaryLines,
+          ].join('\n'),
+        }),
+      });
+      emailDelivered = resendRes.ok;
+    } catch {
+      emailDelivered = false;
+    }
+  }
+
+  return c.json(
+    {
+      ok: true,
+      ticket,
+      pricing,
+      emailDelivered,
+    },
+    201
+  );
+});
+
+function planUpgradeErrorResponse(
+  c: AppContext,
+  requiredTier: PlanTier,
+  message: string
+) {
+  return c.json(
+    {
+      error: message,
+      code: 'PLAN_UPGRADE_REQUIRED',
+      requiredTier,
+    },
+    403
+  );
+}
+
+const VALID_STOCK_UNITS = new Set<StockUnit>(['unidad', 'kg', 'g', 'litro']);
+
+// --- STOCK MODULE (PLAN STOCK TOTAL) ---
+app.get('/api/stock', requireAuth, async (c) => {
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return planUpgradeErrorResponse(
+      c,
+      'stock',
+      'El control de stock conectado está disponible en el Plan Stock Total ($ 70.000/mes).'
+    );
+  }
+  const data = await listStockForTenant(c.env.DB, tenant.id);
+  return c.json(data);
+});
+
+app.post('/api/stock', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return planUpgradeErrorResponse(
+      c,
+      'stock',
+      'Activá el Plan Stock Total ($ 70.000/mes) para gestionar el inventario.'
+    );
+  }
+  if (isTenantSubscriptionPaused(tenant)) {
+    return c.json(
+      { error: 'Tu servicio está vencido. Renová para modificar el stock.' },
+      402
+    );
+  }
+
+  const body = await readJsonBody(c);
+  const name = clampText(body.name, 120);
+  if (!name) {
+    return c.json({ error: 'Ingresá el nombre del producto.' }, 400);
+  }
+
+  const category = VALID_CATEGORIES.has(body.category as ProductCategory)
+    ? (body.category as ProductCategory)
+    : 'Varios';
+  const unit: StockUnit = VALID_STOCK_UNITS.has(body.unit as StockUnit)
+    ? (body.unit as StockUnit)
+    : 'unidad';
+  const quantity =
+    typeof body.quantity === 'number' && Number.isFinite(body.quantity)
+      ? Math.max(0, body.quantity)
+      : 0;
+  const minQuantity =
+    typeof body.minQuantity === 'number' && Number.isFinite(body.minQuantity)
+      ? Math.max(0, body.minQuantity)
+      : 5;
+  const salePrice =
+    typeof body.salePrice === 'number' && Number.isFinite(body.salePrice) && body.salePrice >= 0
+      ? body.salePrice
+      : undefined;
+  const costPrice =
+    typeof body.costPrice === 'number' && Number.isFinite(body.costPrice) && body.costPrice >= 0
+      ? body.costPrice
+      : undefined;
+  const aliases = Array.isArray(body.aliases)
+    ? body.aliases.slice(0, 15).map((a) => clampText(a, 80)).filter(Boolean)
+    : [];
+
+  const profile = c.get('authProfile');
+  const item = await createStockItem(c.env.DB, {
+    tenantId: auth.tenantId,
+    name,
+    category,
+    unit,
+    quantity,
+    minQuantity,
+    salePrice,
+    costPrice,
+    aliases,
+    actorName: profile.fullName.replace(/\s*\(.*\)$/, ''),
+  });
+  return c.json({ item }, 201);
+});
+
+app.post('/api/stock/import', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return planUpgradeErrorResponse(
+      c,
+      'stock',
+      'Activá el Plan Stock Total ($ 70.000/mes) para importar stock desde un documento.'
+    );
+  }
+  if (isTenantSubscriptionPaused(tenant)) {
+    return c.json(
+      { error: 'Tu servicio está vencido. Renová para importar inventario.' },
+      402
+    );
+  }
+
+  const body = await readJsonBody(c);
+  const rawRows = Array.isArray(body.rows) ? body.rows.slice(0, 500) : [];
+  if (rawRows.length === 0) {
+    return c.json({ error: 'No hay productos válidos para importar.' }, 400);
+  }
+
+  const mode = body.mode === 'skip_existing' ? 'skip_existing' : 'upsert';
+  const cleanedRows = rawRows
+    .map((r) => {
+      const row = (r || {}) as Record<string, unknown>;
+      const name = clampText(row.name, 120);
+      if (!name) return null;
+      const category = VALID_CATEGORIES.has(row.category as ProductCategory)
+        ? (row.category as ProductCategory)
+        : 'Varios';
+      const unit: StockUnit = VALID_STOCK_UNITS.has(row.unit as StockUnit)
+        ? (row.unit as StockUnit)
+        : 'unidad';
+      const quantity =
+        typeof row.quantity === 'number' && Number.isFinite(row.quantity)
+          ? Math.max(0, row.quantity)
+          : 0;
+      const minQuantity =
+        typeof row.minQuantity === 'number' && Number.isFinite(row.minQuantity)
+          ? Math.max(0, row.minQuantity)
+          : 5;
+      const salePrice =
+        typeof row.salePrice === 'number' && Number.isFinite(row.salePrice) && row.salePrice >= 0
+          ? row.salePrice
+          : undefined;
+      const costPrice =
+        typeof row.costPrice === 'number' && Number.isFinite(row.costPrice) && row.costPrice >= 0
+          ? row.costPrice
+          : undefined;
+      const aliases = Array.isArray(row.aliases)
+        ? row.aliases.slice(0, 15).map((a) => clampText(a, 80)).filter(Boolean)
+        : [];
+      return {
+        name,
+        category,
+        unit,
+        quantity,
+        minQuantity,
+        ...(salePrice !== undefined ? { salePrice } : {}),
+        ...(costPrice !== undefined ? { costPrice } : {}),
+        aliases,
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+
+  if (cleanedRows.length === 0) {
+    return c.json({ error: 'No encontramos nombres válidos de productos en la lista.' }, 400);
+  }
+
+  const profile = c.get('authProfile');
+  const result = await bulkImportStockItems(c.env.DB, {
+    tenantId: auth.tenantId,
+    actorName: profile.fullName.replace(/\s*\(.*\)$/, ''),
+    mode,
+    rows: cleanedRows,
+  });
+
+  const latestStock = await listStockForTenant(c.env.DB, auth.tenantId);
+  return c.json(
+    {
+      ...result,
+      items: latestStock.items,
+      movements: latestStock.movements,
+    },
+    201
+  );
+});
+
+app.patch('/api/stock/:id', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return planUpgradeErrorResponse(
+      c,
+      'stock',
+      'Activá el Plan Stock Total ($ 70.000/mes) para editar productos de stock.'
+    );
+  }
+  const body = await readJsonBody(c);
+  const patch: Parameters<typeof updateStockItem>[3] = {};
+  if (typeof body.name === 'string' && body.name.trim()) {
+    patch.name = clampText(body.name, 120);
+  }
+  if (VALID_CATEGORIES.has(body.category as ProductCategory)) {
+    patch.category = body.category as ProductCategory;
+  }
+  if (VALID_STOCK_UNITS.has(body.unit as StockUnit)) {
+    patch.unit = body.unit as StockUnit;
+  }
+  if (typeof body.quantity === 'number' && Number.isFinite(body.quantity)) {
+    patch.quantity = Math.max(0, body.quantity);
+  }
+  if (typeof body.minQuantity === 'number' && Number.isFinite(body.minQuantity)) {
+    patch.minQuantity = Math.max(0, body.minQuantity);
+  }
+  if (body.salePrice === null) {
+    patch.salePrice = null;
+  } else if (typeof body.salePrice === 'number' && Number.isFinite(body.salePrice) && body.salePrice >= 0) {
+    patch.salePrice = body.salePrice;
+  }
+  if (body.costPrice === null) {
+    patch.costPrice = null;
+  } else if (typeof body.costPrice === 'number' && Number.isFinite(body.costPrice) && body.costPrice >= 0) {
+    patch.costPrice = body.costPrice;
+  }
+  if (Array.isArray(body.aliases)) {
+    patch.aliases = body.aliases.slice(0, 15).map((a) => clampText(a, 80)).filter(Boolean);
+  }
+
+  const profile = c.get('authProfile');
+  const updated = await updateStockItem(
+    c.env.DB,
+    c.req.param('id') || '',
+    auth.tenantId,
+    patch,
+    profile.fullName.replace(/\s*\(.*\)$/, '')
+  );
+  if (!updated) {
+    return c.json({ error: 'Producto de stock no encontrado.' }, 404);
+  }
+  return c.json({ item: updated });
+});
+
+app.post('/api/stock/:id/adjust', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return planUpgradeErrorResponse(
+      c,
+      'stock',
+      'Activá el Plan Stock Total ($ 70.000/mes) para ajustar stock.'
+    );
+  }
+  const body = await readJsonBody(c);
+  const delta = Number(body.delta);
+  if (!Number.isFinite(delta) || delta === 0) {
+    return c.json({ error: 'Indicá una variación válida de stock.' }, 400);
+  }
+  const note = clampText(body.note, 140);
+  const profile = c.get('authProfile');
+  const item = await adjustStockItem(
+    c.env.DB,
+    c.req.param('id') || '',
+    auth.tenantId,
+    delta,
+    note,
+    profile.fullName.replace(/\s*\(.*\)$/, '')
+  );
+  if (!item) {
+    return c.json({ error: 'Producto de stock no encontrado.' }, 404);
+  }
+  return c.json({ item });
+});
+
+app.delete('/api/stock/:id', requireAuth, enforceSameOrigin, async (c) => {
+  const auth = c.get('auth');
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'stock_sync')) {
+    return planUpgradeErrorResponse(
+      c,
+      'stock',
+      'Activá el Plan Stock Total ($ 70.000/mes) para gestionar el inventario.'
+    );
+  }
+  if (auth.role !== 'owner') {
+    return c.json({ error: 'Solo el dueño puede eliminar productos del inventario.' }, 403);
+  }
+  const deleted = await deleteStockItem(c.env.DB, c.req.param('id') || '', auth.tenantId);
+  if (!deleted) {
+    return c.json({ error: 'Producto de stock no encontrado.' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+// --- BOT ASISTENTE MODULE (PLAN BOT ASISTENTE & STOCK TOTAL) ---
+async function buildTenantAssistantSnapshot(
+  db: D1Database,
+  tenant: StoredTenant
+) {
+  const [salesSync, profiles, stockData] = await Promise.all([
+    listSalesForSync(db, tenant.id, { windowDays: 120 }),
+    getProfilesForTenant(db, tenant.id),
+    hasPlanCapability(tenant.planTier, 'stock_sync')
+      ? listStockForTenant(db, tenant.id)
+      : Promise.resolve({ items: [], movements: [] }),
+  ]);
+  return buildBusinessAssistantContext({
+    tenant,
+    sales: salesSync.sales,
+    profiles,
+    stockItems: stockData.items,
+  });
+}
+
+app.get('/api/bot/messages', requireAuth, async (c) => {
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'bot_chat' as PlanCapability)) {
+    return planUpgradeErrorResponse(
+      c,
+      'asistente',
+      'El Bot Asistente está disponible desde el Plan Bot Asistente ($ 40.000/mes).'
+    );
+  }
+  const [messages, snapshot] = await Promise.all([
+    listBotMessages(c.env.DB, tenant.id),
+    buildTenantAssistantSnapshot(c.env.DB, tenant),
+  ]);
+  return c.json({ messages, snapshot });
+});
+
+app.post('/api/bot/chat', requireAuth, enforceSameOrigin, async (c) => {
+  const tenant = c.get('authTenant');
+  const profile = c.get('authProfile');
+  if (!hasPlanCapability(tenant.planTier, 'bot_chat')) {
+    return planUpgradeErrorResponse(
+      c,
+      'asistente',
+      'Activá el Plan Bot Asistente ($ 40.000/mes) para conversar con el bot sobre tu negocio.'
+    );
+  }
+  const body = await readJsonBody(c);
+  const question = clampText(body.message, 1000);
+  if (!question) {
+    return c.json({ error: 'Escribí una pregunta para el bot.' }, 400);
+  }
+
+  const [history, snapshot] = await Promise.all([
+    listBotMessages(c.env.DB, tenant.id, 12),
+    buildTenantAssistantSnapshot(c.env.DB, tenant),
+  ]);
+
+  const { reply, engine } = await generateBusinessAssistantReply({
+    question,
+    context: snapshot,
+    history,
+    apiKey: c.env.GROQ_API_KEY,
+  });
+
+  if (engine === 'groq') {
+    await Promise.all([
+      recordUsage(c.env.DB, 'groq', 'text_requests', 1),
+      recordUsage(
+        c.env.DB,
+        'groq',
+        'text_tokens',
+        estimateTextTokens(question.length + reply.length)
+      ),
+    ]);
+  }
+
+  const [userMessage, assistantMessage] = await appendBotMessages(c.env.DB, tenant.id, [
+    {
+      role: 'user',
+      channel: 'web',
+      content: question,
+      createdByName: profile.fullName.replace(/\s*\(.*\)$/, ''),
+    },
+    {
+      role: 'assistant',
+      channel: 'web',
+      content: reply,
+    },
+  ]);
+
+  return c.json({
+    userMessage,
+    assistantMessage,
+    engine,
+    snapshot,
+  });
+});
+
+app.delete('/api/bot/messages', requireAuth, enforceSameOrigin, async (c) => {
+  const tenant = c.get('authTenant');
+  if (!hasPlanCapability(tenant.planTier, 'bot_chat')) {
+    return planUpgradeErrorResponse(
+      c,
+      'asistente',
+      'Activá el Plan Bot Asistente ($ 40.000/mes).'
+    );
+  }
+  await clearBotMessages(c.env.DB, tenant.id);
+  return c.json({ ok: true });
 });
 
 app.post('/api/tenants/profiles', requireAuth, enforceSameOrigin, async (c) => {
@@ -1559,7 +2168,7 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
         ? (voiceMeta as Record<string, unknown>)
         : undefined;
 
-    const created = await insertSalesItems(c.env.DB, {
+    const { items: created, stockUpdates } = await insertSalesItems(c.env.DB, {
       tenantId,
       profileId: profile.id,
       profileName: profile.fullName.replace(/\s*\(.*\)$/, ''),
@@ -1597,7 +2206,7 @@ app.post('/api/sales/confirm', requireAuth, enforceSameOrigin, async (c) => {
       });
     }
 
-    return c.json({ items: created }, 201);
+    return c.json({ items: created, stockUpdates }, 201);
   } catch {
     return c.json({ error: 'No se pudo guardar la operación confirmada.' }, 500);
   }
@@ -1875,7 +2484,12 @@ app.delete('/api/sales/:id', requireAuth, enforceSameOrigin, async (c) => {
     );
   }
 
-  const deleted = await deleteSaleItem(c.env.DB, c.req.param('id') || '', auth.tenantId);
+  const deleted = await deleteSaleItem(
+    c.env.DB,
+    c.req.param('id') || '',
+    auth.tenantId,
+    c.get('authProfile').fullName.replace(/\s*\(.*\)$/, '')
+  );
   if (!deleted) {
     return c.json({ error: 'Venta no encontrada.' }, 404);
   }
@@ -1895,6 +2509,44 @@ app.get('/api/webhook/whatsapp', (c) => {
   return c.text('Forbidden', 403);
 });
 
+async function sendWhatsappTextMessage(params: {
+  accessToken?: string;
+  phoneNumberId?: string;
+  toPhone: string;
+  text: string;
+}): Promise<boolean> {
+  const token = params.accessToken?.trim();
+  const phoneNumberId = params.phoneNumberId?.trim();
+  const toDigits = params.toPhone.replace(/\D/g, '');
+  if (!token || !phoneNumberId || toDigits.length < 8 || !params.text.trim()) {
+    return false;
+  }
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/v20.0/${encodeURIComponent(phoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: toDigits,
+          type: 'text',
+          text: {
+            preview_url: false,
+            body: params.text.slice(0, 3500),
+          },
+        }),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function processWhatsappWebhookEvent(
   env: WorkerEnv,
   rawBody: string,
@@ -1904,11 +2556,14 @@ async function processWhatsappWebhookEvent(
   processed: boolean;
   reason?: string;
   attributedTo?: string;
+  replySent?: boolean;
+  replyText?: string;
 }> {
   const body = JSON.parse(rawBody) as {
     entry?: Array<{
       changes?: Array<{
         value?: {
+          metadata?: { phone_number_id?: string };
           messages?: Array<{
             from?: string;
             type?: string;
@@ -1924,6 +2579,8 @@ async function processWhatsappWebhookEvent(
   const change = entry?.changes?.[0]?.value;
   const message = change?.messages?.[0];
   const fromPhone = message?.from || '';
+  const phoneNumberId =
+    change?.metadata?.phone_number_id || env.WHATSAPP_PHONE_NUMBER_ID || '';
 
   if (message && fromPhone) {
     // Best-effort self-metering for the private /consumos panel.
@@ -2004,6 +2661,9 @@ async function processWhatsappWebhookEvent(
     }
   }
 
+  let replySent = false;
+  let replyText: string | undefined;
+
   if (transcript.trim()) {
     if (source === 'whatsapp_audio') {
       await Promise.all([
@@ -2016,39 +2676,104 @@ async function processWhatsappWebhookEvent(
         ),
       ]);
     }
-    const tenantVoiceConfig = await getKioscoVoiceConfig(env.DB, tenant.id);
-    const { items: drafts, engine } = await parseSalesWithGroqOrLocal(
-      transcript,
-      tenantVoiceConfig,
-      groqKey
-    );
-    if (engine === 'groq_llama') {
-      await Promise.all([
-        recordUsage(env.DB, 'groq', 'text_requests', 1),
-        recordUsage(
-          env.DB,
-          'groq',
-          'text_tokens',
-          estimateTextTokens(transcript.length)
-        ),
-      ]);
-    }
-    if (drafts.length > 0) {
-      await insertSalesItems(env.DB, {
-        tenantId: tenant.id,
-        profileId: senderProfile.id,
-        profileName: senderProfile.fullName.replace(/\s*\(.*\)$/, ''),
-        drafts,
-        source,
-        rawTranscript: transcript,
+
+    const canReply = hasPlanCapability(tenant.planTier, 'bot_chat');
+    if (canReply && isBusinessQuestion(transcript)) {
+      const snapshot = await buildTenantAssistantSnapshot(env.DB, tenant);
+      const history = await listBotMessages(env.DB, tenant.id, 8);
+      const { reply, engine } = await generateBusinessAssistantReply({
+        question: transcript,
+        context: snapshot,
+        history,
+        apiKey: groqKey,
       });
+      if (engine === 'groq') {
+        await Promise.all([
+          recordUsage(env.DB, 'groq', 'text_requests', 1),
+          recordUsage(
+            env.DB,
+            'groq',
+            'text_tokens',
+            estimateTextTokens(transcript.length + reply.length)
+          ),
+        ]);
+      }
+      await appendBotMessages(env.DB, tenant.id, [
+        {
+          role: 'user',
+          channel: 'whatsapp',
+          content: transcript,
+          createdByName: senderProfile.fullName.replace(/\s*\(.*\)$/, ''),
+        },
+        {
+          role: 'assistant',
+          channel: 'whatsapp',
+          content: reply,
+        },
+      ]);
+      replyText = reply;
       await activateTenantWhatsappAndReward(env.DB, tenant.id);
+      replySent = await sendWhatsappTextMessage({
+        accessToken: env.WHATSAPP_ACCESS_TOKEN,
+        phoneNumberId,
+        toPhone: fromPhone,
+        text: reply,
+      });
+    } else {
+      const tenantVoiceConfig = await getKioscoVoiceConfig(env.DB, tenant.id);
+      const { items: drafts, engine } = await parseSalesWithGroqOrLocal(
+        transcript,
+        tenantVoiceConfig,
+        groqKey
+      );
+      if (engine === 'groq_llama') {
+        await Promise.all([
+          recordUsage(env.DB, 'groq', 'text_requests', 1),
+          recordUsage(
+            env.DB,
+            'groq',
+            'text_tokens',
+            estimateTextTokens(transcript.length)
+          ),
+        ]);
+      }
+      if (drafts.length > 0) {
+        const { items: inserted, stockUpdates } = await insertSalesItems(env.DB, {
+          tenantId: tenant.id,
+          profileId: senderProfile.id,
+          profileName: senderProfile.fullName.replace(/\s*\(.*\)$/, ''),
+          drafts,
+          source,
+          rawTranscript: transcript,
+        });
+        await activateTenantWhatsappAndReward(env.DB, tenant.id);
+
+        if (canReply) {
+          const summaryLines = inserted.map((it) =>
+            it.totalPrice > 0
+              ? `${it.quantity}× ${it.productName} ($ ${it.totalPrice.toLocaleString('es-AR')})`
+              : `${it.quantity}× ${it.productName}`
+          );
+          replyText = formatWhatsappOperationReply({
+            summaryLines,
+            stockUpdates,
+          });
+          replySent = await sendWhatsappTextMessage({
+            accessToken: env.WHATSAPP_ACCESS_TOKEN,
+            phoneNumberId,
+            toPhone: fromPhone,
+            text: replyText,
+          });
+        }
+      }
     }
   }
 
   return {
     processed: true,
     attributedTo: senderProfile.fullName,
+    replySent,
+    ...(replyText ? { replyText } : {}),
   };
 }
 
@@ -2109,7 +2834,7 @@ app.post('/api/webhook/whatsapp', async (c) => {
       const outcome = await task;
       return c.json({
         received: true,
-        replySent: false,
+        replySent: outcome?.replySent ?? false,
         ...(outcome || {}),
       });
     }

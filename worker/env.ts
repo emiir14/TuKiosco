@@ -8,10 +8,16 @@ export interface WorkerEnv {
   SESSION_SECRET?: string;
   WHATSAPP_VERIFY_TOKEN?: string;
   WHATSAPP_ACCESS_TOKEN?: string;
+  WHATSAPP_PHONE_NUMBER_ID?: string;
   WHATSAPP_APP_SECRET?: string;
   RESEND_API_KEY?: string;
   SUPPORT_WHATSAPP_PHONE?: string;
   SUPPORT_EMAIL?: string;
+  BILLING_BANK_ALIAS?: string;
+  BILLING_BANK_CBU?: string;
+  BILLING_BANK_HOLDER?: string;
+  BILLING_BANK_NAME?: string;
+  BILLING_BANK_CUIT?: string;
   APP_URL?: string;
   // Private /consumos admin panel.
   USAGE_ADMIN_USER?: string;
