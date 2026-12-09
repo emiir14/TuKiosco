@@ -756,7 +756,7 @@ app.get('/api/usage/overview', requireUsageAuth, async (c) => {
       resetAt: monthReset,
       resetLabel: 'Mensual · día 1 00:00 UTC',
       approximate: true,
-      note: 'Cada respuesta del bot o confirmación enviada suma 1. Meta otorga ~1.000 mensajes de servicio gratis por número y mes; desde el 1.001 puede cobrar. El saldo exacto no lo expone la API, por eso se estima localmente.',
+      note: 'Cada respuesta del bot o confirmación enviada suma 1. Meta otorga ~1.000 mensajes de servicio gratis por número y mes; desde el 1.001 puede cobrar. El saldo exacto no lo expone la API: usá este contador para decidir cuándo pausar las respuestas por WhatsApp y evitar costos.',
     }),
     usageMetric({
       id: 'meta_inbound_today',
@@ -828,7 +828,7 @@ app.get('/api/usage/overview', requireUsageAuth, async (c) => {
         'Los mensajes que el cliente envía al negocio son gratuitos; lo que se mide es lo que respondemos.',
         'Las respuestas del bot y las confirmaciones de operación cuentan como mensajes de servicio enviados.',
         'Meta otorga un cupo gratuito mensual por número (~1.000 mensajes de servicio desde octubre 2026) y no publica el saldo restante por API: el contador es una estimación local.',
-        'Si te acercás al cupo, el bot puede seguir respondiendo solo desde el panel para no generar costos.',
+        'Usá este contador para decidir cuándo pausar las respuestas por WhatsApp y evitar cargos una vez superado el cupo.',
       ],
       metrics: metaMetrics,
     },
