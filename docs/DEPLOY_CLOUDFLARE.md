@@ -114,6 +114,57 @@ Actualizar `APP_URL` en `wrangler.jsonc` y redeployar:
 npm run deploy
 ```
 
+## 5.1 Deploy automático desde GitHub (opcional, recomendado)
+
+El repo incluye `.github/workflows/deploy.yml`. Cada `git push` a `main`
+ejecuta, en este orden:
+
+1. `npm ci`
+2. `npm run lint`
+3. Tests (`src/lib/salesLogic.test.ts`)
+4. Aplicación de migraciones pendientes de D1 (`wrangler d1 migrations apply`)
+5. `npm run build`
+6. `npx wrangler deploy`
+7. Verificación de `GET /api/health`
+
+Si falla el lint, un test, una migración o el build, **no se publica**. También
+se puede disparar a mano desde GitHub → **Actions → Deploy a Cloudflare → Run
+workflow**.
+
+### Configurar el secreto
+
+En GitHub → **Settings → Secrets and variables → Actions → New repository
+secret**:
+
+- Nombre: `CLOUDFLARE_API_TOKEN`
+- Valor: un API Token de Cloudflare con permisos de cuenta:
+  - **Workers Scripts: Edit**
+  - **D1: Edit**
+  - **Account Settings: Read**
+
+El `CLOUDFLARE_ACCOUNT_ID` ya está fijado en el workflow
+(`c9b3141135917789810f6064c39c2a15`), igual que en `wrangler.jsonc`.
+
+El token se crea en Cloudflare → **My Profile → API Tokens → Create Token**.
+Conviene usar la plantilla **Edit Cloudflare Workers** y agregar **D1: Edit** si
+no viene incluida. No lo compartas por chat ni lo commitees.
+
+### Migraciones: cuándo hay que hacer algo
+
+No hay que correr migraciones a mano en cada push. El workflow aplica sólo las
+que todavía no estén registradas en `d1_migrations`. La migración histórica
+`20261209_plan_tier_billing_cycle.sql` ya quedó marcada como aplicada porque sus
+columnas ya existían; `20261210_cash_sessions.sql` también quedó aplicada.
+
+Para cambios futuros:
+
+- Agregá el archivo `.sql` en `migrations/`.
+- Si es un cambio destructivo (borrar/renombrar columnas, perder datos),
+  revisalo antes de pushear: el CI lo aplicará solo.
+- Para ver el estado: `npx wrangler d1 migrations list tukiosco-db --remote`.
+
+El deploy manual sigue disponible con `npm run deploy`.
+
 ## 6. Smoke test
 
 1. `GET /api/health` → `ok: true`, `d1Connected: true`, `groqConfigured: true`.
