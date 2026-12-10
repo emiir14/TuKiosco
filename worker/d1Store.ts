@@ -3573,14 +3573,20 @@ export async function checkLoginRateLimit(
     return { blocked: false, retryAfterSeconds: 0 };
   }
   await ensureDbReady(db);
+  // Batch the per-rule lookups into a single D1 round trip (login is a hot
+  // path and avoids one network hop per rule).
+  const results = await db.batch<StoredRateLimitRow>(
+    rules.map((rule) =>
+      db
+        .prepare(
+          'SELECT rate_key, failures, first_failure_at, locked_until FROM login_rate_limits WHERE rate_key = ?'
+        )
+        .bind(rule.key)
+    )
+  );
   let maxRetryAfter = 0;
-  for (const rule of rules) {
-    const row = await db
-      .prepare(
-        'SELECT rate_key, failures, first_failure_at, locked_until FROM login_rate_limits WHERE rate_key = ?'
-      )
-      .bind(rule.key)
-      .first<StoredRateLimitRow>();
+  for (const result of results) {
+    const row = (result.results?.[0] as StoredRateLimitRow | undefined) || null;
     const status = checkRateLimitRow(row, nowMs);
     if (status.blocked && status.retryAfterSeconds > maxRetryAfter) {
       maxRetryAfter = status.retryAfterSeconds;
