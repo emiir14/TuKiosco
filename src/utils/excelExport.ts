@@ -1,5 +1,11 @@
 import * as XLSX from 'xlsx';
-import type { SaleItem, TenantInfo, TenantProfile } from '../types';
+import type {
+  CashMovement,
+  CashSession,
+  SaleItem,
+  TenantInfo,
+  TenantProfile,
+} from '../types';
 import {
   computeFiadoAccounts,
   computeSalesLedgerPartitions,
@@ -179,6 +185,95 @@ function buildTopProductsWorksheet(items: SaleItem[]): XLSX.WorkSheet {
   return wsTop;
 }
 
+function buildCashSessionsWorksheet(sessions: CashSession[]): XLSX.WorkSheet {
+  const rows = sessions.map((session) => {
+    const opened = new Date(session.openedAt);
+    const closed = session.closedAt ? new Date(session.closedAt) : null;
+    return {
+      'Fecha apertura': opened.toLocaleDateString('es-AR'),
+      'Hora apertura': opened.toLocaleTimeString('es-AR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+      'Abrió': sanitizeExcelCell(session.openedByName),
+      'Fondo inicial ($)': session.openingCash,
+      'Estado': session.status === 'closed' ? 'Cerrado' : 'Abierto',
+      'Fecha cierre': closed ? closed.toLocaleDateString('es-AR') : '',
+      'Hora cierre': closed
+        ? closed.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })
+        : '',
+      'Cerró': sanitizeExcelCell(session.closedByName || ''),
+      'Esperado ($)': session.expectedCash ?? '',
+      'Contado ($)': session.countedCash ?? '',
+      'Diferencia ($)': session.difference ?? '',
+      'Nota': sanitizeExcelCell(session.note || ''),
+    };
+  });
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [
+          {
+            'Fecha apertura': 'Sin arqueos registrados',
+            'Hora apertura': '',
+            'Abrió': '',
+            'Fondo inicial ($)': 0,
+            'Estado': '',
+            'Fecha cierre': '',
+            'Hora cierre': '',
+            'Cerró': '',
+            'Esperado ($)': '',
+            'Contado ($)': '',
+            'Diferencia ($)': '',
+            'Nota': '',
+          },
+        ]
+  );
+  ws['!cols'] = [
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 20 },
+    { wch: 16 },
+    { wch: 10 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 20 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 32 },
+  ];
+  return ws;
+}
+
+function buildCashMovementsWorksheet(movements: CashMovement[]): XLSX.WorkSheet {
+  const rows = movements.map((movement) => {
+    const dt = new Date(movement.createdAt);
+    return {
+      Fecha: dt.toLocaleDateString('es-AR'),
+      Hora: dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }),
+      Tipo: movement.type === 'deposit' ? 'Ingreso de cambio' : 'Retiro',
+      'Monto ($)': movement.amount,
+      Nota: sanitizeExcelCell(movement.note || ''),
+      'Registrado por': sanitizeExcelCell(movement.createdByName),
+    };
+  });
+  const ws = XLSX.utils.json_to_sheet(
+    rows.length > 0
+      ? rows
+      : [{ Fecha: 'Sin retiros ni ingresos', Hora: '', Tipo: '', 'Monto ($)': 0, Nota: '', 'Registrado por': '' }]
+  );
+  ws['!cols'] = [
+    { wch: 12 },
+    { wch: 8 },
+    { wch: 20 },
+    { wch: 14 },
+    { wch: 32 },
+    { wch: 20 },
+  ];
+  return ws;
+}
+
 function safeFileSlug(tenantName: string): string {
   return tenantName
     .toLowerCase()
@@ -205,6 +300,27 @@ function buildCoreSalesWorkbook(items: SaleItem[]): XLSX.WorkBook {
   return wb;
 }
 
+export function exportCashToExcel(input: {
+  tenantName: string;
+  sessions: CashSession[];
+  movements: CashMovement[];
+}): void {
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    wb,
+    buildCashSessionsWorksheet(input.sessions),
+    'Arqueos'
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    buildCashMovementsWorksheet(input.movements),
+    'Movimientos'
+  );
+  const safeSlug = safeFileSlug(input.tenantName);
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(wb, `tukiosco-arqueos-${safeSlug || 'caja'}-${dateStamp}.xlsx`);
+}
+
 export function exportSalesToExcel(items: SaleItem[], tenantName: string): void {
   const wb = buildCoreSalesWorkbook(items);
   const safeSlug = safeFileSlug(tenantName);
@@ -216,9 +332,22 @@ export function exportFullBackupToExcel(input: {
   tenant: TenantInfo;
   sales: SaleItem[];
   profiles: TenantProfile[];
+  cashSessions?: CashSession[];
+  cashMovements?: CashMovement[];
 }): void {
-  const { tenant, sales, profiles } = input;
+  const { tenant, sales, profiles, cashSessions, cashMovements } = input;
   const wb = buildCoreSalesWorkbook(sales);
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    buildCashSessionsWorksheet(cashSessions || []),
+    'Arqueos de Caja'
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    buildCashMovementsWorksheet(cashMovements || []),
+    'Movimientos de Caja'
+  );
 
   const fiadoAccounts = computeFiadoAccounts(sales);
   const fiadoRows = fiadoAccounts.pending.map((cust) => ({

@@ -6,6 +6,10 @@ import type {
   AssumablePaymentMethod,
   BillingCycle,
   BotChatMessage,
+  CashMovement,
+  CashMovementType,
+  CashSession,
+  CashSessionSummary,
   KioscoVoiceConfig,
   NotificationCategory,
   NotificationTargetTab,
@@ -52,6 +56,11 @@ import {
   phonesMatch,
   resolveWhatsappSender,
 } from '../src/lib/whatsappRouting';
+import {
+  CASH_DIFFERENCE_ALERT_THRESHOLD_ARS,
+  computeCashDifference,
+  computeCashExpected,
+} from '../src/lib/cash';
 import {
   checkRateLimitRow,
   computeNextFailureState,
@@ -289,9 +298,51 @@ const STOCK_BOT_SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_bot_messages_tenant_created ON bot_messages (tenant_id, created_at ASC)`,
 ];
 
+// Arqueo de caja: una sesión (turno) abierta por vez y movimientos manuales
+// (retiros/ingresos de cambio). Los cierres quedan sellados.
+const CASH_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS cash_sessions (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    opened_by_profile_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+    opened_by_name TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    opening_cash REAL NOT NULL DEFAULT 0 CHECK (opening_cash >= 0),
+    closed_by_profile_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+    closed_by_name TEXT,
+    closed_at TEXT,
+    expected_cash REAL,
+    counted_cash REAL,
+    difference REAL,
+    bill_breakdown_json TEXT,
+    summary_json TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_cash_sessions_tenant_opened ON cash_sessions (tenant_id, opened_at DESC)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_sessions_one_open ON cash_sessions (tenant_id) WHERE status = 'open'`,
+  `CREATE TABLE IF NOT EXISTS cash_movements (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES cash_sessions(id) ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK (type IN ('withdrawal', 'deposit')),
+    amount REAL NOT NULL CHECK (amount > 0),
+    note TEXT,
+    created_by_profile_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+    created_by_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON cash_movements (session_id, created_at ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_cash_movements_tenant_created ON cash_movements (tenant_id, created_at DESC)`,
+  // Un cierre no se puede modificar (sellado). La apertura sí pasa a cerrada.
+  `CREATE TRIGGER IF NOT EXISTS trg_cash_sessions_sealed BEFORE UPDATE ON cash_sessions WHEN OLD.status = 'closed' BEGIN SELECT RAISE(ABORT, 'cash_session_sealed'); END`,
+];
+
 const SCHEMA_STATEMENTS = [
   ...BASE_SCHEMA_STATEMENTS,
   ...STOCK_BOT_SCHEMA_STATEMENTS,
+  ...CASH_SCHEMA_STATEMENTS,
 ];
 
 // Bump tenants.data_version on every dashboard-visible mutation so the
@@ -399,6 +450,7 @@ async function ensureDbReady(db: D1Database): Promise<void> {
   // Ensure newer tables & triggers exist on pre-existing D1/SQLite files.
   await db.batch([
     ...STOCK_BOT_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)),
+    ...CASH_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)),
     ...SYNC_TRIGGER_STATEMENTS.map((sql) => db.prepare(sql)),
   ]);
 
@@ -3106,6 +3158,480 @@ export async function clearBotMessages(
     .run();
 }
 
+function parseJsonObject<T>(raw: unknown): T | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as T) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapCashSessionRow(row: Record<string, unknown>): CashSession {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    status: row.status === 'closed' ? 'closed' : 'open',
+    ...(row.opened_by_profile_id
+      ? { openedByProfileId: String(row.opened_by_profile_id) }
+      : {}),
+    openedByName: String(row.opened_by_name || ''),
+    openedAt: String(row.opened_at),
+    openingCash: Number(row.opening_cash) || 0,
+    ...(row.closed_by_profile_id
+      ? { closedByProfileId: String(row.closed_by_profile_id) }
+      : {}),
+    ...(row.closed_by_name ? { closedByName: String(row.closed_by_name) } : {}),
+    ...(row.closed_at ? { closedAt: String(row.closed_at) } : {}),
+    ...(row.expected_cash !== null && row.expected_cash !== undefined
+      ? { expectedCash: Number(row.expected_cash) || 0 }
+      : {}),
+    ...(row.counted_cash !== null && row.counted_cash !== undefined
+      ? { countedCash: Number(row.counted_cash) || 0 }
+      : {}),
+    ...(row.difference !== null && row.difference !== undefined
+      ? { difference: Number(row.difference) || 0 }
+      : {}),
+    ...(parseJsonObject<Record<string, number>>(row.bill_breakdown_json)
+      ? {
+          billBreakdown: parseJsonObject<Record<string, number>>(
+            row.bill_breakdown_json
+          ),
+        }
+      : {}),
+    ...(parseJsonObject<CashSessionSummary>(row.summary_json)
+      ? {
+          summary: parseJsonObject<CashSessionSummary>(row.summary_json),
+        }
+      : {}),
+    ...(row.note ? { note: String(row.note) } : {}),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapCashMovementRow(row: Record<string, unknown>): CashMovement {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    sessionId: String(row.session_id),
+    type: row.type === 'deposit' ? 'deposit' : 'withdrawal',
+    amount: Number(row.amount) || 0,
+    ...(row.note ? { note: String(row.note) } : {}),
+    ...(row.created_by_profile_id
+      ? { createdByProfileId: String(row.created_by_profile_id) }
+      : {}),
+    createdByName: String(row.created_by_name || ''),
+    createdAt: String(row.created_at),
+  };
+}
+
+export async function getOpenCashSession(
+  db: D1Database,
+  tenantId: string
+): Promise<CashSession | null> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare(
+      `SELECT * FROM cash_sessions
+       WHERE tenant_id = ? AND status = 'open'
+       ORDER BY opened_at DESC LIMIT 1`
+    )
+    .bind(tenantId)
+    .first<Record<string, unknown>>();
+  return row ? mapCashSessionRow(row) : null;
+}
+
+export async function listCashSessions(
+  db: D1Database,
+  tenantId: string,
+  limit = 60
+): Promise<CashSession[]> {
+  await ensureDbReady(db);
+  const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
+  const res = await db
+    .prepare(
+      `SELECT * FROM cash_sessions
+       WHERE tenant_id = ?
+       ORDER BY opened_at DESC LIMIT ?`
+    )
+    .bind(tenantId, safeLimit)
+    .all<Record<string, unknown>>();
+  return (res.results || []).map(mapCashSessionRow);
+}
+
+export async function listCashMovementsForSession(
+  db: D1Database,
+  tenantId: string,
+  sessionId: string
+): Promise<CashMovement[]> {
+  await ensureDbReady(db);
+  const res = await db
+    .prepare(
+      `SELECT * FROM cash_movements
+       WHERE tenant_id = ? AND session_id = ?
+       ORDER BY created_at ASC`
+    )
+    .bind(tenantId, sessionId)
+    .all<Record<string, unknown>>();
+  return (res.results || []).map(mapCashMovementRow);
+}
+
+export async function getCashSalesAggregate(
+  db: D1Database,
+  tenantId: string,
+  fromIso: string,
+  toIso: string
+): Promise<{
+  cashSales: number;
+  fiadoSettlements: number;
+  fiadoCollections: number;
+  cashExpenses: number;
+  cashPurchases: number;
+}> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare(
+      `SELECT
+        COALESCE(SUM(CASE WHEN entry_type = 'sale' AND payment_method = 'Efectivo'
+          AND fiado_settled_at IS NULL AND created_at >= ? AND created_at < ?
+          THEN total_price ELSE 0 END), 0) AS cash_sales,
+        COALESCE(SUM(CASE WHEN entry_type = 'sale' AND fiado_paid = 1
+          AND fiado_paid_method = 'Efectivo'
+          AND fiado_settled_at >= ? AND fiado_settled_at < ?
+          THEN total_price ELSE 0 END), 0) AS fiado_settlements,
+        COALESCE(SUM(CASE WHEN entry_type = 'cobro_fiado' AND payment_method = 'Efectivo'
+          AND created_at >= ? AND created_at < ?
+          THEN total_price ELSE 0 END), 0) AS fiado_collections,
+        COALESCE(SUM(CASE WHEN entry_type = 'expense' AND payment_method = 'Efectivo'
+          AND created_at >= ? AND created_at < ?
+          THEN total_price ELSE 0 END), 0) AS cash_expenses,
+        COALESCE(SUM(CASE WHEN entry_type = 'compra' AND payment_method = 'Efectivo'
+          AND created_at >= ? AND created_at < ?
+          THEN total_price ELSE 0 END), 0) AS cash_purchases
+       FROM sales_items
+       WHERE tenant_id = ?`
+    )
+    .bind(fromIso, toIso, fromIso, toIso, fromIso, toIso, fromIso, toIso, fromIso, toIso, tenantId)
+    .first<Record<string, unknown>>();
+
+  return {
+    cashSales: Number(row?.cash_sales) || 0,
+    fiadoSettlements: Number(row?.fiado_settlements) || 0,
+    fiadoCollections: Number(row?.fiado_collections) || 0,
+    cashExpenses: Number(row?.cash_expenses) || 0,
+    cashPurchases: Number(row?.cash_purchases) || 0,
+  };
+}
+
+export async function getCashMovementTotals(
+  db: D1Database,
+  tenantId: string,
+  sessionId: string
+): Promise<{ withdrawals: number; deposits: number }> {
+  await ensureDbReady(db);
+  const row = await db
+    .prepare(
+      `SELECT
+        COALESCE(SUM(CASE WHEN type = 'withdrawal' THEN amount ELSE 0 END), 0) AS withdrawals,
+        COALESCE(SUM(CASE WHEN type = 'deposit' THEN amount ELSE 0 END), 0) AS deposits
+       FROM cash_movements
+       WHERE tenant_id = ? AND session_id = ?`
+    )
+    .bind(tenantId, sessionId)
+    .first<Record<string, unknown>>();
+  return {
+    withdrawals: Number(row?.withdrawals) || 0,
+    deposits: Number(row?.deposits) || 0,
+  };
+}
+
+export async function computeCashSessionExpected(
+  db: D1Database,
+  session: CashSession,
+  untilIso: string = new Date().toISOString()
+): Promise<CashSessionSummary> {
+  const [sales, movementTotals] = await Promise.all([
+    getCashSalesAggregate(db, session.tenantId, session.openedAt, untilIso),
+    getCashMovementTotals(db, session.tenantId, session.id),
+  ]);
+  return computeCashExpected({
+    openingCash: session.openingCash,
+    ...sales,
+    ...movementTotals,
+  });
+}
+
+export class CashSessionError extends Error {
+  code: 'CASH_SESSION_OPEN' | 'NO_OPEN_CASH_SESSION' | 'CASH_SESSION_CLOSED';
+
+  constructor(
+    code: 'CASH_SESSION_OPEN' | 'NO_OPEN_CASH_SESSION' | 'CASH_SESSION_CLOSED',
+    message: string
+  ) {
+    super(message);
+    this.name = 'CashSessionError';
+    this.code = code;
+  }
+}
+
+export async function openCashSession(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    profileId: string;
+    profileName: string;
+    openingCash: number;
+  }
+): Promise<CashSession> {
+  await ensureDbReady(db);
+  const existing = await getOpenCashSession(db, input.tenantId);
+  if (existing) {
+    throw new CashSessionError(
+      'CASH_SESSION_OPEN',
+      'Ya hay un turno de caja abierto.'
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = `cash_${crypto.randomUUID().slice(0, 10)}`;
+  try {
+    await db
+      .prepare(
+        `INSERT INTO cash_sessions (
+          id, tenant_id, status, opened_by_profile_id, opened_by_name,
+          opened_at, opening_cash, created_at
+        ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        input.tenantId,
+        input.profileId,
+        input.profileName,
+        nowIso,
+        Math.max(0, Math.round(input.openingCash * 100) / 100),
+        nowIso
+      )
+      .run();
+  } catch {
+    // La unique partial index evita dos aperturas simultáneas.
+    throw new CashSessionError(
+      'CASH_SESSION_OPEN',
+      'Ya hay un turno de caja abierto.'
+    );
+  }
+
+  const created = await db
+    .prepare('SELECT * FROM cash_sessions WHERE id = ? AND tenant_id = ?')
+    .bind(id, input.tenantId)
+    .first<Record<string, unknown>>();
+  if (!created) {
+    throw new CashSessionError('NO_OPEN_CASH_SESSION', 'No se pudo abrir la caja.');
+  }
+  return mapCashSessionRow(created);
+}
+
+export async function addCashMovement(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    profileId: string;
+    profileName: string;
+    type: CashMovementType;
+    amount: number;
+    note?: string;
+  }
+): Promise<CashMovement> {
+  await ensureDbReady(db);
+  const session = await getOpenCashSession(db, input.tenantId);
+  if (!session) {
+    throw new CashSessionError(
+      'NO_OPEN_CASH_SESSION',
+      'Abrí un turno de caja antes de registrar movimientos.'
+    );
+  }
+
+  const id = `cashmov_${crypto.randomUUID().slice(0, 10)}`;
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO cash_movements (
+        id, tenant_id, session_id, type, amount, note,
+        created_by_profile_id, created_by_name, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      input.tenantId,
+      session.id,
+      input.type,
+      Math.round(input.amount * 100) / 100,
+      input.note || null,
+      input.profileId,
+      input.profileName,
+      nowIso
+    )
+    .run();
+
+  const created = await db
+    .prepare('SELECT * FROM cash_movements WHERE id = ? AND tenant_id = ?')
+    .bind(id, input.tenantId)
+    .first<Record<string, unknown>>();
+  if (!created) {
+    throw new CashSessionError(
+      'NO_OPEN_CASH_SESSION',
+      'No se pudo registrar el movimiento.'
+    );
+  }
+  return mapCashMovementRow(created);
+}
+
+export async function closeCashSession(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    profileId: string;
+    profileName: string;
+    sessionId: string;
+    countedCash: number;
+    billBreakdown?: Record<string, number>;
+    note?: string;
+  }
+): Promise<{ session: CashSession; summary: CashSessionSummary }> {
+  await ensureDbReady(db);
+  const session = await getOpenCashSession(db, input.tenantId);
+  if (!session || session.id !== input.sessionId) {
+    throw new CashSessionError(
+      'NO_OPEN_CASH_SESSION',
+      'No hay un turno abierto para cerrar.'
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const summary = await computeCashSessionExpected(db, session, nowIso);
+  const countedCash = Math.max(0, Math.round(input.countedCash * 100) / 100);
+  const difference = computeCashDifference(countedCash, summary.expectedCash);
+
+  const result = await db
+    .prepare(
+      `UPDATE cash_sessions SET
+        status = 'closed', closed_by_profile_id = ?, closed_by_name = ?,
+        closed_at = ?, expected_cash = ?, counted_cash = ?, difference = ?,
+        bill_breakdown_json = ?, summary_json = ?, note = ?
+       WHERE id = ? AND tenant_id = ? AND status = 'open'`
+    )
+    .bind(
+      input.profileId,
+      input.profileName,
+      nowIso,
+      summary.expectedCash,
+      countedCash,
+      difference,
+      input.billBreakdown ? JSON.stringify(input.billBreakdown) : null,
+      JSON.stringify(summary),
+      input.note || null,
+      session.id,
+      input.tenantId
+    )
+    .run();
+
+  if (!result.meta || result.meta.changes === 0) {
+    throw new CashSessionError(
+      'NO_OPEN_CASH_SESSION',
+      'El turno ya estaba cerrado.'
+    );
+  }
+
+  const closedRow = await db
+    .prepare('SELECT * FROM cash_sessions WHERE id = ? AND tenant_id = ?')
+    .bind(session.id, input.tenantId)
+    .first<Record<string, unknown>>();
+  if (!closedRow) {
+    throw new CashSessionError(
+      'CASH_SESSION_CLOSED',
+      'No se pudo leer el cierre.'
+    );
+  }
+
+  if (Math.abs(difference) >= CASH_DIFFERENCE_ALERT_THRESHOLD_ARS) {
+    const kind = difference > 0 ? 'sobrante' : 'faltante';
+    const amount = `$ ${Math.round(Math.abs(difference)).toLocaleString('es-AR')}`;
+    await createNotification(db, {
+      tenantId: input.tenantId,
+      title: `Arqueo de caja con ${kind}`,
+      body: `${input.profileName} cerró el turno con un ${kind} de ${amount}. Esperado: $ ${Math.round(summary.expectedCash).toLocaleString('es-AR')} · Contado: $ ${Math.round(countedCash).toLocaleString('es-AR')}.`,
+      category: 'alert',
+      targetTab: 'cash',
+      amountLabel: `${difference > 0 ? '+' : '-'}${amount}`,
+    });
+  }
+
+  return { session: mapCashSessionRow(closedRow), summary };
+}
+
+export async function getCashAssistantSnapshot(
+  db: D1Database,
+  tenantId: string
+): Promise<{
+  openSession: {
+    openedAt: string;
+    openedByName: string;
+    openingCash: number;
+    expectedCash: number;
+  } | null;
+  lastClosed: {
+    closedAt: string;
+    closedByName: string;
+    expectedCash: number;
+    countedCash: number;
+    difference: number;
+    note?: string;
+  } | null;
+}> {
+  await ensureDbReady(db);
+  const openSession = await getOpenCashSession(db, tenantId);
+  const closedRes = await db
+    .prepare(
+      `SELECT * FROM cash_sessions
+       WHERE tenant_id = ? AND status = 'closed'
+       ORDER BY closed_at DESC LIMIT 1`
+    )
+    .bind(tenantId)
+    .first<Record<string, unknown>>();
+
+  let open: {
+    openedAt: string;
+    openedByName: string;
+    openingCash: number;
+    expectedCash: number;
+  } | null = null;
+  if (openSession) {
+    const summary = await computeCashSessionExpected(db, openSession);
+    open = {
+      openedAt: openSession.openedAt,
+      openedByName: openSession.openedByName,
+      openingCash: openSession.openingCash,
+      expectedCash: summary.expectedCash,
+    };
+  }
+
+  const closed = closedRes ? mapCashSessionRow(closedRes) : null;
+  return {
+    openSession: open,
+    lastClosed:
+      closed && closed.closedAt
+        ? {
+            closedAt: closed.closedAt,
+            closedByName: closed.closedByName || closed.openedByName,
+            expectedCash: closed.expectedCash || 0,
+            countedCash: closed.countedCash || 0,
+            difference: closed.difference || 0,
+            ...(closed.note ? { note: closed.note } : {}),
+          }
+        : null,
+  };
+}
+
 export async function getFullTenantExportData(
   db: D1Database,
   tenantId: string
@@ -3113,17 +3639,36 @@ export async function getFullTenantExportData(
   tenant: StoredTenant | undefined;
   sales: SaleItem[];
   profiles: TenantProfile[];
+  cashSessions: CashSession[];
+  cashMovements: CashMovement[];
   exportedAt: string;
 }> {
-  const [tenant, sales, profiles] = await Promise.all([
+  const [tenant, sales, profiles, cashSessions] = await Promise.all([
     getTenantById(db, tenantId),
     listSalesForTenant(db, tenantId),
     getProfilesForTenant(db, tenantId),
+    listCashSessions(db, tenantId, 500),
   ]);
+  const sessionIds = cashSessions.map((s) => s.id);
+  let cashMovements: CashMovement[] = [];
+  if (sessionIds.length > 0) {
+    const placeholders = sessionIds.map(() => '?').join(',');
+    const movementsRes = await db
+      .prepare(
+        `SELECT * FROM cash_movements
+         WHERE tenant_id = ? AND session_id IN (${placeholders})
+         ORDER BY created_at ASC`
+      )
+      .bind(tenantId, ...sessionIds)
+      .all<Record<string, unknown>>();
+    cashMovements = (movementsRes.results || []).map(mapCashMovementRow);
+  }
   return {
     tenant,
     sales,
     profiles,
+    cashSessions,
+    cashMovements,
     exportedAt: new Date().toISOString(),
   };
 }

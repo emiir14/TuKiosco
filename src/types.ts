@@ -322,6 +322,61 @@ export interface SupportTicket {
   createdAt: string;
 }
 
+export type CashSessionStatus = 'open' | 'closed';
+
+export type CashMovementType = 'withdrawal' | 'deposit';
+
+export interface CashSessionSummary {
+  openingCash: number;
+  cashSales: number;
+  fiadoSettlements: number;
+  fiadoCollections: number;
+  cashExpenses: number;
+  cashPurchases: number;
+  withdrawals: number;
+  deposits: number;
+  expectedCash: number;
+}
+
+export interface CashSession {
+  id: string;
+  tenantId: string;
+  status: CashSessionStatus;
+  openedByProfileId?: string;
+  openedByName: string;
+  openedAt: string;
+  openingCash: number;
+  closedByProfileId?: string;
+  closedByName?: string;
+  closedAt?: string;
+  expectedCash?: number;
+  countedCash?: number;
+  difference?: number;
+  billBreakdown?: Record<string, number>;
+  summary?: CashSessionSummary;
+  note?: string;
+  createdAt: string;
+}
+
+export interface CashMovement {
+  id: string;
+  tenantId: string;
+  sessionId: string;
+  type: CashMovementType;
+  amount: number;
+  note?: string;
+  createdByProfileId?: string;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface CashPanelData {
+  session: CashSession | null;
+  movements: CashMovement[];
+  expected: CashSessionSummary | null;
+  sessions: CashSession[];
+}
+
 export interface AuthSession {
   token: string;
   profile: TenantProfile;
@@ -401,6 +456,7 @@ export type NotificationCategory =
 export type NotificationTargetTab =
   | 'overview'
   | 'sales'
+  | 'cash'
   | 'stock'
   | 'assistant'
   | 'plans'

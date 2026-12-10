@@ -57,6 +57,15 @@ import {
   getVoiceUsageSummary,
   insertSalesItems,
   listBotMessages,
+  addCashMovement,
+  closeCashSession,
+  CashSessionError,
+  computeCashSessionExpected,
+  getCashAssistantSnapshot,
+  getOpenCashSession,
+  listCashMovementsForSession,
+  listCashSessions,
+  openCashSession,
   listNotificationsForTenant,
   listSalesForSync,
   listSalesPage,
@@ -205,6 +214,7 @@ TuKiosco reemplaza el cuaderno de papel del mostrador. En lugar de cargar miles 
 - **Modo Mostrador con caja rápida**: Botones rápidos personalizables con productos frecuentes y cambio en vivo.
 - **Perfiles Dueño y Cajero (Operador) con candado de 1 hora**: El dueño crea cuentas para sus empleados desde su panel.
 - **Cierre de caja y descarga en Excel (.xlsx)**: Totales del día, desglose por medio de pago y planilla descargable.
+- **Arqueo de caja por turno**: Fondo inicial, retiros de efectivo, conteo por total o por billete, diferencia contra lo esperado, alerta al dueño si supera $ 5.000 y cierres sellados en el historial.
 
 ## URLs públicas
 - Inicio (Kioscos): /
@@ -1074,6 +1084,147 @@ app.get('/api/tenants/export', requireAuth, async (c) => {
   return c.json(payload);
 });
 
+// --- ARQUEO DE CAJA ---
+function cashErrorResponse(c: AppContext, error: unknown) {
+  if (error instanceof CashSessionError) {
+    const status = error.code === 'CASH_SESSION_OPEN' ? 409 : 409;
+    return c.json({ error: error.message, code: error.code }, status);
+  }
+  return c.json({ error: 'No se pudo completar la operación de caja.' }, 500);
+}
+
+function sanitizeBillBreakdown(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entries = Object.entries(raw as Record<string, unknown>).slice(0, 24);
+  const clean: Record<string, number> = {};
+  for (const [key, value] of entries) {
+    if (!/^\d{1,6}$/.test(key)) continue;
+    const count = Number(value);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    clean[key] = Math.min(10_000, Math.floor(count));
+  }
+  return Object.keys(clean).length > 0 ? clean : undefined;
+}
+
+app.get('/api/cash', requireAuth, async (c) => {
+  const tenantId = c.get('auth').tenantId;
+  const [session, sessions] = await Promise.all([
+    getOpenCashSession(c.env.DB, tenantId),
+    listCashSessions(c.env.DB, tenantId),
+  ]);
+
+  let movements: Awaited<ReturnType<typeof listCashMovementsForSession>> = [];
+  let expected: Awaited<ReturnType<typeof computeCashSessionExpected>> | null =
+    null;
+  if (session) {
+    [movements, expected] = await Promise.all([
+      listCashMovementsForSession(c.env.DB, tenantId, session.id),
+      computeCashSessionExpected(c.env.DB, session),
+    ]);
+  }
+
+  return c.json({ session, movements, expected, sessions });
+});
+
+app.post('/api/cash/open', requireAuth, enforceSameOrigin, async (c) => {
+  const currentTenant = c.get('authTenant');
+  if (isTenantSubscriptionPaused(currentTenant)) {
+    return c.json(
+      { error: 'Tu servicio está pausado. Renová para abrir la caja.' },
+      402
+    );
+  }
+  const body = await readJsonBody(c);
+  const openingCash = Number(body.openingCash);
+  if (!Number.isFinite(openingCash) || openingCash < 0 || openingCash > 100_000_000) {
+    return c.json({ error: 'Indicá un fondo de caja válido.' }, 400);
+  }
+  const profile = c.get('authProfile');
+  try {
+    const session = await openCashSession(c.env.DB, {
+      tenantId: currentTenant.id,
+      profileId: profile.id,
+      profileName: profile.fullName.replace(/\s*\(.*\)$/, ''),
+      openingCash,
+    });
+    return c.json({ session }, 201);
+  } catch (error) {
+    return cashErrorResponse(c, error);
+  }
+});
+
+app.post('/api/cash/movements', requireAuth, enforceSameOrigin, async (c) => {
+  const currentTenant = c.get('authTenant');
+  if (isTenantSubscriptionPaused(currentTenant)) {
+    return c.json(
+      { error: 'Tu servicio está pausado. Renová para registrar movimientos.' },
+      402
+    );
+  }
+  const body = await readJsonBody(c);
+  const type = body.type === 'deposit' ? 'deposit' : body.type === 'withdrawal' ? 'withdrawal' : '';
+  if (!type) {
+    return c.json({ error: 'Tipo de movimiento inválido.' }, 400);
+  }
+  const amount = Number(body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 100_000_000) {
+    return c.json({ error: 'Indicá un monto válido.' }, 400);
+  }
+  const note = clampText(body.note, 300) || undefined;
+  const profile = c.get('authProfile');
+  try {
+    const movement = await addCashMovement(c.env.DB, {
+      tenantId: currentTenant.id,
+      profileId: profile.id,
+      profileName: profile.fullName.replace(/\s*\(.*\)$/, ''),
+      type,
+      amount,
+      note,
+    });
+    const session = await getOpenCashSession(c.env.DB, currentTenant.id);
+    const expected = session
+      ? await computeCashSessionExpected(c.env.DB, session)
+      : null;
+    return c.json({ movement, expected }, 201);
+  } catch (error) {
+    return cashErrorResponse(c, error);
+  }
+});
+
+app.post('/api/cash/close', requireAuth, enforceSameOrigin, async (c) => {
+  const currentTenant = c.get('authTenant');
+  if (isTenantSubscriptionPaused(currentTenant)) {
+    return c.json(
+      { error: 'Tu servicio está pausado. Renová para cerrar la caja.' },
+      402
+    );
+  }
+  const body = await readJsonBody(c);
+  const sessionId = clampText(body.sessionId, 80);
+  const countedCash = Number(body.countedCash);
+  if (!sessionId) {
+    return c.json({ error: 'Falta el turno a cerrar.' }, 400);
+  }
+  if (!Number.isFinite(countedCash) || countedCash < 0 || countedCash > 100_000_000) {
+    return c.json({ error: 'Indicá un monto contado válido.' }, 400);
+  }
+  const profile = c.get('authProfile');
+  try {
+    const { session, summary } = await closeCashSession(c.env.DB, {
+      tenantId: currentTenant.id,
+      profileId: profile.id,
+      profileName: profile.fullName.replace(/\s*\(.*\)$/, ''),
+      sessionId,
+      countedCash,
+      billBreakdown: sanitizeBillBreakdown(body.billBreakdown),
+      note: clampText(body.note, 500) || undefined,
+    });
+    return c.json({ session, expected: summary });
+  } catch (error) {
+    return cashErrorResponse(c, error);
+  }
+});
+
 app.post('/api/tenants/subscription', requireAuth, enforceSameOrigin, async (c) => {
   const auth = c.get('auth');
   if (auth.role !== 'owner') {
@@ -1645,18 +1796,20 @@ async function buildTenantAssistantSnapshot(
   db: D1Database,
   tenant: StoredTenant
 ) {
-  const [salesSync, profiles, stockData] = await Promise.all([
+  const [salesSync, profiles, stockData, cash] = await Promise.all([
     listSalesForSync(db, tenant.id, { windowDays: 120 }),
     getProfilesForTenant(db, tenant.id),
     hasPlanCapability(tenant.planTier, 'stock_sync')
       ? listStockForTenant(db, tenant.id)
       : Promise.resolve({ items: [], movements: [] }),
+    getCashAssistantSnapshot(db, tenant.id),
   ]);
   return buildBusinessAssistantContext({
     tenant,
     sales: salesSync.sales,
     profiles,
     stockItems: stockData.items,
+    cash,
   });
 }
 

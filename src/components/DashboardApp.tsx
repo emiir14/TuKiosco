@@ -133,6 +133,7 @@ import { ChangeCalculatorModal } from './ChangeCalculatorModal';
 import { CounterModePanel } from './CounterModePanel';
 import { FloatingBotWidget } from './FloatingBotWidget';
 import { NotificationBellPopover, NotificationsPage } from './NotificationsCenter';
+import { CashReconciliationPanel } from './CashReconciliationPanel';
 import { NotificationToasts } from './NotificationToasts';
 import { PlansModule } from './PlansModule';
 import { SalesCharts } from './SalesCharts';
@@ -166,6 +167,9 @@ import type {
   AppNotification,
   AuthSession,
   BillingCycle,
+  CashMovement,
+  CashPanelData,
+  CashSession,
   KioscoVoiceConfig,
   PaymentMethod,
   PlanTier,
@@ -183,6 +187,7 @@ export type DashboardTab =
   | 'overview'
   | 'sales'
   | 'counter'
+  | 'cash'
   | 'stock'
   | 'assistant'
   | 'notifications'
@@ -2091,11 +2096,15 @@ export function DashboardApp({
           tenant?: TenantInfo;
           sales?: SaleItem[];
           profiles?: TenantProfile[];
+          cashSessions?: CashSession[];
+          cashMovements?: CashMovement[];
         };
         exportFullBackupToExcel({
           tenant: payload.tenant || session.tenant,
           sales: payload.sales || sales,
           profiles: payload.profiles || profiles,
+          cashSessions: payload.cashSessions || [],
+          cashMovements: payload.cashMovements || [],
         });
       } else {
         exportFullBackupToExcel({
@@ -2207,6 +2216,15 @@ export function DashboardApp({
       icon: Zap,
     },
     {
+      id: 'cash',
+      group: 'operacion',
+      label: 'Arqueo de Caja',
+      shortLabel: 'Arqueo',
+      pageTitle: 'Arqueo de caja',
+      iconTone: 'sidebar-icon-tone-2',
+      icon: Wallet,
+    },
+    {
       id: 'stock',
       group: 'operacion',
       label: 'Stock',
@@ -2310,7 +2328,9 @@ export function DashboardApp({
       n.id === 'notifications'
   );
   const mobileDrawerItems = [
-    ...operacionItems.filter((n) => n.id === 'stock' || n.id === 'assistant'),
+    ...operacionItems.filter(
+      (n) => n.id === 'cash' || n.id === 'stock' || n.id === 'assistant'
+    ),
     ...adminItems,
   ];
 
@@ -3243,6 +3263,22 @@ export function DashboardApp({
 
                 {renderPendingConfirmationAndFeedback()}
               </Card>
+            </motion.div>
+          )}
+
+          {/* TAB: ARQUEO DE CAJA */}
+          {activeTab === 'cash' && (
+            <motion.div
+              key="tab-cash"
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: 'easeOut' }}
+            >
+              <CashReconciliationPanel
+                token={session.token}
+                tenantName={session.tenant.name}
+                onExported={() => void refreshNotifications()}
+              />
             </motion.div>
           )}
 

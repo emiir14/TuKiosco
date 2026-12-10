@@ -9,6 +9,7 @@ import type {
 } from '../types';
 import { getPlanDefinition, hasPlanCapability } from './plans';
 import { formatARS } from './analytics';
+import type { CashAssistantSnapshot } from './cash';
 
 export interface BusinessAssistantContext {
   tenantName: string;
@@ -35,6 +36,7 @@ export interface BusinessAssistantContext {
   stockItemsCount: number;
   lowStockItems: Array<{ name: string; quantity: number; minQuantity: number; unit: string }>;
   stockItemsSample: Array<{ name: string; quantity: number; unit: string }>;
+  cash: CashAssistantSnapshot;
 }
 
 const AR_OFFSET_MS = -3 * 60 * 60 * 1000;
@@ -66,7 +68,7 @@ export function isBusinessQuestion(rawText: string): boolean {
     /^(?:cuanto|cuantos|cuanta|cuantas|como|cual|cuales|quien|quienes|que|dame|decime|mostrame|pasame|resumen|reporte|consulta|stock)\b/,
     /\b(?:cuanto\s+(?:vendi|vendimos|facture|entro|hay|tengo|debemos|me\s+deben|gaste|pague))\b/,
     /\b(?:como\s+(?:va|fue|cerro|anduvo)\s+(?:el\s+dia|la\s+caja|la\s+semana|el\s+mes|hoy))\b/,
-    /\b(?:plata\s+en\s+(?:caja|cajon)|efectivo\s+en\s+cajon|cierre\s+de\s+caja|resumen\s+(?:de\s+)?hoy)\b/,
+    /\b(?:plata\s+en\s+(?:caja|cajon)|efectivo\s+en\s+cajon|cierre\s+de\s+caja|arqueo|cuadre|faltante|sobrante|resumen\s+(?:de\s+)?hoy)\b/,
     /\b(?:quien\s+(?:debe|me\s+debe)|fiados?\s+pendientes?|envases?\s+(?:pendientes?|prestados?))\b/,
     /\b(?:cuanto\s+stock|que\s+stock|stock\s+(?:de|bajo)|falta\s+reponer|producto\s+mas\s+vendido|lo\s+mas\s+vendido)\b/,
   ];
@@ -84,6 +86,7 @@ export function buildBusinessAssistantContext(params: {
   sales: SaleItem[];
   profiles?: TenantProfile[];
   stockItems?: StockItem[];
+  cash?: CashAssistantSnapshot;
   now?: Date;
 }): BusinessAssistantContext {
   const now = params.now || new Date();
@@ -245,6 +248,7 @@ export function buildBusinessAssistantContext(params: {
       quantity: s.quantity,
       unit: s.unit,
     })),
+    cash: params.cash || { openSession: null, lastClosed: null },
   };
 }
 
@@ -272,6 +276,22 @@ export function formatAssistantContextForPrompt(ctx: BusinessAssistantContext): 
         : 'Todavía sin ventas hoy'
     }`,
   ];
+
+  if (ctx.cash.openSession) {
+    lines.push(
+      `Turno de caja abierto por ${ctx.cash.openSession.openedByName} a las ${new Date(ctx.cash.openSession.openedAt).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}: fondo ${formatARS(ctx.cash.openSession.openingCash, 'ARS')}, efectivo esperado ahora ${formatARS(ctx.cash.openSession.expectedCash, 'ARS')}.`
+    );
+  } else {
+    lines.push('No hay turno de caja abierto en este momento.');
+  }
+
+  if (ctx.cash.lastClosed) {
+    const c = ctx.cash.lastClosed;
+    const diff = Math.round(c.difference);
+    lines.push(
+      `Último arqueo cerrado por ${c.closedByName} el ${new Date(c.closedAt).toLocaleDateString('es-AR')}: esperado ${formatARS(c.expectedCash, 'ARS')}, contado ${formatARS(c.countedCash, 'ARS')}, ${diff === 0 ? 'caja exacta' : diff > 0 ? `sobrante ${formatARS(diff, 'ARS')}` : `faltante ${formatARS(Math.abs(diff), 'ARS')}`}${c.note ? ` (nota: ${c.note})` : ''}.`
+    );
+  }
 
   if (hasPlanCapability(ctx.planTier, 'stock_sync')) {
     lines.push(
@@ -338,6 +358,32 @@ export function answerBusinessQuestionLocally(
       .map((d) => `${d.name} (${formatARS(d.total, 'ARS')})`)
       .join(', ');
     return `Tenés ${formatARS(ctx.pendingFiadosTotal, 'ARS')} pendientes en fiados de ${ctx.pendingFiadosCount} cliente(s). Principales: ${top}.`;
+  }
+
+  if (/\b(?:arqueo|cuadre|cierre\s+de\s+(?:caja|turno)|faltante|sobrante)\b/.test(q)) {
+    if (!ctx.cash.openSession && !ctx.cash.lastClosed) {
+      return 'Todavía no hay arqueos de caja registrados. Podés abrir un turno y cerrarlo desde la pestaña Arqueo de Caja.';
+    }
+    const parts: string[] = [];
+    if (ctx.cash.lastClosed) {
+      const c = ctx.cash.lastClosed;
+      const diff = Math.round(c.difference);
+      parts.push(
+        `Último cierre (${new Date(c.closedAt).toLocaleDateString('es-AR')}, ${c.closedByName}): esperado ${formatARS(c.expectedCash, 'ARS')}, contado ${formatARS(c.countedCash, 'ARS')}, ${
+          diff === 0
+            ? 'caja exacta'
+            : diff > 0
+            ? `sobrante ${formatARS(diff, 'ARS')}`
+            : `faltante ${formatARS(Math.abs(diff), 'ARS')}`
+        }`
+      );
+    }
+    if (ctx.cash.openSession) {
+      parts.push(
+        `Turno abierto por ${ctx.cash.openSession.openedByName}: fondo ${formatARS(ctx.cash.openSession.openingCash, 'ARS')} y efectivo esperado ahora ${formatARS(ctx.cash.openSession.expectedCash, 'ARS')}`
+      );
+    }
+    return `${parts.join('. ')}.`;
   }
 
   if (/\b(?:efectivo|caja\s+chica|plata\s+en\s+(?:caja|el\s+cajon)|en\s+el\s+cajon)\b/.test(q)) {

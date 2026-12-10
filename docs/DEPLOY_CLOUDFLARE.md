@@ -56,8 +56,10 @@ Copiar el `database_id` devuelto y reemplazarlo en `wrangler.jsonc`:
 npm run db:init:remote
 ```
 
-El schema incluye `tenants.data_version` y los triggers que mantienen el sync
-barato. En bases existentes, el Worker migra solo al primer request.
+El schema incluye `tenants.data_version`, los triggers que mantienen el sync
+barato y las tablas de arqueo (`cash_sessions`, `cash_movements`). En bases
+existentes, el Worker migra solo al primer request; también podés aplicar
+`migrations/20261210_cash_sessions.sql` con `wrangler d1 execute`.
 
 ## 4. Configurar secrets
 

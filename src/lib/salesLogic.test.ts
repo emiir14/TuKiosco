@@ -1964,6 +1964,241 @@ test('BILLING_CYCLES & calculatePlanPricing apply 15% (6m) and 25% (12m) discoun
   assert.equal(stockAnnual.savingsArs, 210000);
 });
 
+test('cash expected calculation includes float, cash sales, fiado collections, expenses and withdrawals', async () => {
+  const {
+    computeCashExpected,
+    computeCashDifference,
+    computeBillTotal,
+    describeCashDifference,
+    CASH_DIFFERENCE_ALERT_THRESHOLD_ARS,
+  } = await import('./cash');
+
+  const summary = computeCashExpected({
+    openingCash: 10000,
+    cashSales: 3000,
+    fiadoSettlements: 500,
+    fiadoCollections: 2000,
+    cashExpenses: 1000,
+    cashPurchases: 500,
+    withdrawals: 1500,
+    deposits: 300,
+  });
+
+  assert.equal(summary.expectedCash, 12800);
+  assert.equal(computeCashDifference(12500, 12800), -300);
+  assert.equal(describeCashDifference(-300).status, 'shortage');
+  assert.equal(describeCashDifference(0).status, 'exact');
+  assert.equal(describeCashDifference(300).status, 'surplus');
+  assert.equal(CASH_DIFFERENCE_ALERT_THRESHOLD_ARS, 5000);
+
+  assert.equal(
+    computeBillTotal({ '1000': 3, '200': 2, '100': 1, '500': '1', basura: 9 }),
+    4000
+  );
+  assert.equal(computeBillTotal({}), 0);
+});
+
+test('D1 cash sessions compute expected cash, seal closures and alert only over threshold', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createLocalSqliteD1 } = await import('../../worker/localSqliteD1');
+  const {
+    addCashMovement,
+    CashSessionError,
+    closeCashSession,
+    createTenantAndOwner,
+    getCashAssistantSnapshot,
+    getOpenCashSession,
+    insertSalesItems,
+    listCashSessions,
+    listNotificationsForTenant,
+    openCashSession,
+  } = await import('../../worker/d1Store');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tukiosco-cash-test-'));
+  let db: ReturnType<typeof createLocalSqliteD1> | undefined;
+  try {
+    db = createLocalSqliteD1(path.join(tmpDir, 'test.sqlite'));
+    const created = await createTenantAndOwner(db, {
+      kioscoName: 'Kiosco Arqueo Test',
+      ownerName: 'Ana Caja',
+      email: 'ana-arqueo@tukiosco.test',
+      password: 'Password123!',
+      whatsappPhone: '+5491144440000',
+    });
+    const tenantId = created.tenant.id;
+
+    const opened = await openCashSession(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      openingCash: 10000,
+    });
+    assert.equal(opened.status, 'open');
+    assert.equal(opened.openingCash, 10000);
+    assert.equal((await getOpenCashSession(db, tenantId))?.id, opened.id);
+
+    await insertSalesItems(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      source: 'web_texto',
+      drafts: [
+        {
+          productName: 'Venta efectivo',
+          category: 'Varios',
+          quantity: 1,
+          unitPrice: 3000,
+          paymentMethod: 'Efectivo',
+          entryType: 'sale',
+        },
+        {
+          productName: 'Venta transferencia',
+          category: 'Varios',
+          quantity: 1,
+          unitPrice: 5000,
+          paymentMethod: 'Transferencia',
+          entryType: 'sale',
+        },
+        {
+          productName: 'Gasto luz',
+          category: 'Varios',
+          quantity: 1,
+          unitPrice: 1000,
+          paymentMethod: 'Efectivo',
+          entryType: 'expense',
+        },
+        {
+          productName: 'Compra proveedor',
+          category: 'Varios',
+          quantity: 1,
+          unitPrice: 500,
+          paymentMethod: 'Efectivo',
+          entryType: 'compra',
+        },
+        {
+          productName: 'Cobro fiado',
+          category: 'Varios',
+          quantity: 1,
+          unitPrice: 2000,
+          paymentMethod: 'Efectivo',
+          entryType: 'cobro_fiado',
+          customerName: 'Cliente Fiado',
+        },
+      ],
+    });
+
+    await addCashMovement(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      type: 'withdrawal',
+      amount: 1500,
+      note: 'Depósito banco',
+    });
+
+    const snapshot = await getCashAssistantSnapshot(db, tenantId);
+    assert.ok(snapshot.openSession);
+    assert.equal(snapshot.openSession.expectedCash, 12000);
+
+    const firstClose = await closeCashSession(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      sessionId: opened.id,
+      countedCash: 12000,
+    });
+    assert.equal(firstClose.session.status, 'closed');
+    assert.equal(firstClose.summary.expectedCash, 12000);
+    assert.equal(firstClose.session.countedCash, 12000);
+    assert.equal(firstClose.session.difference, 0);
+    assert.equal(firstClose.session.summary?.withdrawals, 1500);
+    assert.equal(firstClose.session.summary?.cashSales, 3000);
+    assert.equal(firstClose.session.summary?.fiadoCollections, 2000);
+
+    // No owner alert for an exact close.
+    const notifsAfterExact = await listNotificationsForTenant(db, tenantId);
+    assert.equal(
+      notifsAfterExact.filter((n) => n.title.includes('Arqueo de caja')).length,
+      0
+    );
+
+    // A closed session is sealed: direct updates are rejected by the trigger.
+    await assert.rejects(
+      async () =>
+        db!
+          .prepare('UPDATE cash_sessions SET note = ? WHERE id = ?')
+          .bind('intento de edición', opened.id)
+          .run(),
+      /cash_session_sealed/
+    );
+
+    // A second close with no open session is rejected.
+    await assert.rejects(
+      async () =>
+        closeCashSession(db!, {
+          tenantId,
+          profileId: created.profile.id,
+          profileName: created.profile.fullName,
+          sessionId: opened.id,
+          countedCash: 12000,
+        }),
+      (error: unknown) =>
+        error instanceof CashSessionError && error.code === 'NO_OPEN_CASH_SESSION'
+    );
+
+    // Second shift: big shortage must alert the owner and keep the breakdown.
+    const second = await openCashSession(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      openingCash: 0,
+    });
+    await insertSalesItems(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      source: 'web_texto',
+      drafts: [
+        {
+          productName: 'Venta efectivo grande',
+          category: 'Varios',
+          quantity: 1,
+          unitPrice: 10000,
+          paymentMethod: 'Efectivo',
+          entryType: 'sale',
+        },
+      ],
+    });
+    const secondClose = await closeCashSession(db, {
+      tenantId,
+      profileId: created.profile.id,
+      profileName: created.profile.fullName,
+      sessionId: second.id,
+      countedCash: 1000,
+      billBreakdown: { '1000': 1 },
+      note: 'Faltó plata',
+    });
+    assert.equal(secondClose.session.difference, -9000);
+    assert.deepEqual(secondClose.session.billBreakdown, { '1000': 1 });
+
+    const notifsAfterShortage = await listNotificationsForTenant(db, tenantId);
+    const alert = notifsAfterShortage.find((n) => n.title.includes('Arqueo de caja'));
+    assert.ok(alert);
+    assert.equal(alert.targetTab, 'cash');
+    assert.match(alert.body, /faltante/);
+
+    const history = await listCashSessions(db, tenantId);
+    assert.equal(history.length, 2);
+    assert.equal(history.filter((s) => s.status === 'closed').length, 2);
+    assert.equal((await getOpenCashSession(db, tenantId)), null);
+  } finally {
+    (db as unknown as { close?: () => void } | undefined)?.close?.();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('D1 createTenantAndOwner and updateTenantPlanTier persist billingCycle across cycles', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
