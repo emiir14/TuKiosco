@@ -372,6 +372,11 @@ export function AuthModal({
                   billingCycle={billingCycle}
                   kioscoName={kioscoName}
                 />
+                <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+                  Tu cuenta arranca en el <strong>Plan Base sin costo</strong>. Si elegís un plan
+                  pago, transferí el monto y avisá el pago: se activa cuando validamos la
+                  transferencia.
+                </p>
               </div>
             </div>
 

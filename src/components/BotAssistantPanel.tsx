@@ -11,17 +11,19 @@ import {
 import type { BusinessAssistantContext } from '../lib/botAssistant';
 import { hasPlanCapability } from '../lib/plans';
 import { formatARS } from '../lib/analytics';
-import type { BotChatMessage, PlanTier } from '../types';
+import type { BotChatMessage, PlanTier, UserRole } from '../types';
 
 interface BotAssistantPanelProps {
   planTier?: PlanTier;
   token: string;
+  role?: UserRole;
   onGoToPlans: () => void;
 }
 
 export const BotAssistantPanel: React.FC<BotAssistantPanelProps> = ({
   planTier,
   token,
+  role,
   onGoToPlans,
 }) => {
   const isUnlocked = hasPlanCapability(planTier, 'bot_chat');
@@ -147,9 +149,16 @@ export const BotAssistantPanel: React.FC<BotAssistantPanelProps> = ({
           <button
             type="button"
             onClick={onGoToPlans}
-            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap shrink-0"
+            disabled={role !== undefined && role !== 'owner'}
+            className={`mt-6 inline-flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              role !== undefined && role !== 'owner'
+                ? 'cursor-not-allowed bg-slate-200 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+            }`}
           >
-            Ver Planes y Tiers
+            {role !== undefined && role !== 'owner'
+              ? 'Pedile al dueño que active el plan'
+              : 'Ver Planes y Tiers'}
             <ArrowRight className="h-4 w-4" />
           </button>
         </div>

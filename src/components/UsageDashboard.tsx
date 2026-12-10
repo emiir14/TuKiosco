@@ -17,10 +17,17 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { AlertBanner, Badge, Card, FieldLabel, Input } from './ui/Surface';
+import { AlertBanner, Badge, Card, FieldLabel, Input, Select } from './ui/Surface';
 import { Button } from './ui/Button';
 import { ThemeToggle } from './ui/ThemeToggle';
-import type { UsageMetricView, UsageOverview, UsageProviderView } from '../types';
+import { BILLING_CYCLES, PLAN_CATALOG } from '../lib/plans';
+import type {
+  BillingCycle,
+  PlanTier,
+  UsageMetricView,
+  UsageOverview,
+  UsageProviderView,
+} from '../types';
 
 const TOKEN_KEY = 'tuki_usage_admin_token';
 
@@ -40,6 +47,12 @@ export function UsageDashboard({
   const [loading, setLoading] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [planEmail, setPlanEmail] = useState('');
+  const [planTier, setPlanTier] = useState<PlanTier>('base');
+  const [planCycle, setPlanCycle] = useState<BillingCycle>('monthly');
+  const [planSubmitting, setPlanSubmitting] = useState(false);
+  const [planFeedback, setPlanFeedback] = useState<string | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
 
   const loadOverview = useCallback(async (authToken: string) => {
     setLoading(true);
@@ -117,6 +130,43 @@ export function UsageDashboard({
     setToken(null);
     setData(null);
     setError(null);
+  }
+
+  async function handleActivatePlan(e: FormEvent) {
+    e.preventDefault();
+    if (!token) return;
+    setPlanSubmitting(true);
+    setPlanError(null);
+    setPlanFeedback(null);
+    try {
+      const res = await fetch('/api/admin/tenants/plan', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          tenantEmail: planEmail,
+          planTier,
+          billingCycle: planCycle,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as
+        | { tenant?: { name?: string }; error?: string }
+        | null;
+      if (!res.ok || !json?.tenant) {
+        throw new Error(json?.error || 'No pudimos activar el plan.');
+      }
+      setPlanFeedback(
+        `Plan activado en ${json.tenant.name || planEmail}. El dueño ya puede usarlo.`
+      );
+    } catch (err) {
+      setPlanError(
+        err instanceof Error ? err.message : 'No pudimos activar el plan.'
+      );
+    } finally {
+      setPlanSubmitting(false);
+    }
   }
 
   const lastUpdated = useMemo(
@@ -269,6 +319,88 @@ export function UsageDashboard({
                     <ProviderCard key={provider.id} provider={provider} />
                   ))}
                 </div>
+
+                <Card className="p-5">
+                  <div className="flex items-start gap-2">
+                    <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                    <div>
+                      <h2 className="text-base font-semibold">
+                        Activar plan tras validar el pago
+                      </h2>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                        Los planes pagos no se activan solos. Verificá la
+                        transferencia y activá el plan del comercio por email del
+                        dueño.
+                      </p>
+                    </div>
+                  </div>
+
+                  <form
+                    className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_150px_150px_auto] sm:items-end"
+                    onSubmit={handleActivatePlan}
+                  >
+                    <div>
+                      <FieldLabel htmlFor="plan-email">Email del dueño</FieldLabel>
+                      <Input
+                        id="plan-email"
+                        type="email"
+                        autoComplete="off"
+                        placeholder="dueno@kiosco.com"
+                        value={planEmail}
+                        onChange={(e) => setPlanEmail(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <FieldLabel htmlFor="plan-tier">Plan</FieldLabel>
+                      <Select
+                        id="plan-tier"
+                        value={planTier}
+                        onChange={(e) =>
+                          setPlanTier(e.target.value as PlanTier)
+                        }
+                      >
+                        {PLAN_CATALOG.map((plan) => (
+                          <option key={plan.id} value={plan.id}>
+                            {plan.shortName}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                    <div>
+                      <FieldLabel htmlFor="plan-cycle">Período</FieldLabel>
+                      <Select
+                        id="plan-cycle"
+                        value={planCycle}
+                        onChange={(e) =>
+                          setPlanCycle(e.target.value as BillingCycle)
+                        }
+                      >
+                        {BILLING_CYCLES.map((cycle) => (
+                          <option key={cycle.id} value={cycle.id}>
+                            {cycle.shortLabel}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                    <Button type="submit" disabled={planSubmitting}>
+                      {planSubmitting ? 'Activando…' : 'Activar plan'}
+                    </Button>
+                  </form>
+
+                  {planError && (
+                    <div className="mt-3">
+                      <AlertBanner tone="error" role="alert">
+                        {planError}
+                      </AlertBanner>
+                    </div>
+                  )}
+                  {planFeedback && (
+                    <div className="mt-3">
+                      <AlertBanner tone="success">{planFeedback}</AlertBanner>
+                    </div>
+                  )}
+                </Card>
 
                 <Card className="p-4">
                   <div className="flex items-start gap-2 text-[11px] leading-relaxed text-muted-foreground">

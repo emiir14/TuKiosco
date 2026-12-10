@@ -104,6 +104,7 @@ import {
   getDailyUsage,
   getUsageMonthTotal,
   getWhatsappMonthStats,
+  markUsageStateOnce,
   nextUtcMidnight,
   nextUtcMonthStart,
   recordUsage,
@@ -856,12 +857,10 @@ app.post('/api/auth/register', enforceSameOrigin, async (c) => {
     const password = typeof body.password === 'string' ? body.password : '';
     const whatsappPhone = clampText(body.whatsappPhone, 40);
     const referralCode = body.referralCode ? clampText(body.referralCode, 32) : undefined;
-    const planTier = normalizePlanTier(
-      typeof body.planTier === 'string' ? body.planTier : 'base'
-    );
-    const billingCycle = normalizeBillingCycle(
-      typeof body.billingCycle === 'string' ? body.billingCycle : 'monthly'
-    );
+    // Todo registro arranca en el Plan Base gratuito. Los planes pagos se
+    // activan recién al validar la transferencia desde el panel.
+    const planTier: PlanTier = 'base';
+    const billingCycle: BillingCycle = 'monthly';
 
     if (!kioscoName || !ownerName || !email || !password) {
       return c.json(
@@ -1093,6 +1092,22 @@ app.post('/api/tenants/subscription', requireAuth, enforceSameOrigin, async (c) 
       403
     );
   }
+
+  // Reactivar un plan pago sin validar el pago permitiría usar los módulos
+  // pagos gratis. Solo el Plan Base puede reactivarse solo.
+  const tenant = c.get('authTenant');
+  if (normalizePlanTier(tenant.planTier) !== 'base') {
+    return c.json(
+      {
+        error:
+          'Para reactivar un plan pago, transferí el monto y avisá el pago. Se habilita cuando validamos la transferencia.',
+        code: 'PAYMENT_REQUIRED',
+        requiredAction: 'notify_transfer',
+      },
+      402
+    );
+  }
+
   const nextStatus: SubscriptionStatus = 'active';
   const updated = await updateTenantSubscription(c.env.DB, auth.tenantId, nextStatus);
   if (!updated) {
@@ -1153,21 +1168,27 @@ app.post('/api/tenants/plan', requireAuth, enforceSameOrigin, async (c) => {
   if (rawTier !== 'base' && rawTier !== 'asistente' && rawTier !== 'stock') {
     return c.json({ error: 'Plan seleccionado inválido.' }, 400);
   }
-  const rawCycle =
-    typeof body.billingCycle === 'string' ? body.billingCycle : undefined;
-  if (
-    rawCycle !== undefined &&
-    rawCycle !== 'monthly' &&
-    rawCycle !== 'semiannual' &&
-    rawCycle !== 'annual'
-  ) {
-    return c.json({ error: 'Período de contratación inválido.' }, 400);
+
+  // Los planes pagos solo se activan después de validar la transferencia.
+  // El dueño puede volver al Plan Base (baja) cuando quiera, pero no puede
+  // auto-activarse un plan superior sin pago.
+  if (rawTier !== 'base') {
+    return c.json(
+      {
+        error:
+          'Para activar un plan pago, transferí el monto y avisá el pago. Se habilita cuando validamos la transferencia.',
+        code: 'PAYMENT_REQUIRED',
+        requiredAction: 'notify_transfer',
+      },
+      402
+    );
   }
+
   const updated = await updateTenantPlanTier(
     c.env.DB,
     auth.tenantId,
-    rawTier as PlanTier,
-    rawCycle as BillingCycle | undefined
+    'base',
+    'monthly'
   );
   if (!updated) {
     return c.json({ error: 'Comercio no encontrado.' }, 404);
@@ -1265,6 +1286,66 @@ app.post('/api/billing/notify-transfer', requireAuth, enforceSameOrigin, async (
     },
     201
   );
+});
+
+// Activación de planes por parte del operador, después de validar el pago por
+// transferencia. Reutiliza la sesión privada del panel /consumos (sin exponer
+// una ruta pública de cambio de plan).
+app.post('/api/admin/tenants/plan', requireUsageAuth, enforceSameOrigin, async (c) => {
+  const body = await readJsonBody(c);
+  const rawTier = typeof body.planTier === 'string' ? body.planTier : '';
+  if (rawTier !== 'base' && rawTier !== 'asistente' && rawTier !== 'stock') {
+    return c.json({ error: 'Plan seleccionado inválido.' }, 400);
+  }
+  const rawCycle =
+    typeof body.billingCycle === 'string' ? body.billingCycle : undefined;
+  if (
+    rawCycle !== undefined &&
+    rawCycle !== 'monthly' &&
+    rawCycle !== 'semiannual' &&
+    rawCycle !== 'annual'
+  ) {
+    return c.json({ error: 'Período de contratación inválido.' }, 400);
+  }
+
+  const tenantIdInput = clampText(body.tenantId, 120);
+  const emailInput = clampText(body.tenantEmail, 160);
+  let tenantId = tenantIdInput;
+  if (!tenantId && emailInput) {
+    const profile = await findProfileByEmail(c.env.DB, emailInput);
+    tenantId = profile?.tenantId || '';
+  }
+  if (!tenantId) {
+    return c.json(
+      { error: 'Indicá el email del dueño o el ID del comercio a activar.' },
+      400
+    );
+  }
+
+  const updated = await updateTenantPlanTier(
+    c.env.DB,
+    tenantId,
+    rawTier as PlanTier,
+    rawCycle as BillingCycle | undefined
+  );
+  if (!updated) {
+    return c.json({ error: 'Comercio no encontrado.' }, 404);
+  }
+
+  if (updated.subscriptionStatus === 'paused') {
+    await updateTenantSubscription(c.env.DB, tenantId, 'active');
+  }
+
+  await createNotification(c.env.DB, {
+    tenantId,
+    title: 'Plan activado',
+    body: `Tu ${getPlanDefinition(rawTier).name} ya está activo. Gracias por transferir.`,
+    category: 'alert',
+    targetTab: 'plans',
+  });
+
+  const refreshed = await getTenantById(c.env.DB, tenantId);
+  return c.json({ ok: true, tenant: refreshed || updated });
 });
 
 function planUpgradeErrorResponse(
@@ -2564,6 +2645,50 @@ async function sendWhatsappTextMessage(params: {
   }
 }
 
+/**
+ * Cortafuegos del cupo gratuito de Meta: si ya enviamos ~1.000 mensajes de
+ * servicio en el mes, dejamos de responder por WhatsApp (el bot sigue
+ * respondiendo en el panel) para no generar cargos.
+ */
+async function isWhatsappOutboundQuotaReached(env: WorkerEnv): Promise<boolean> {
+  try {
+    const total = await getUsageMonthTotal(
+      env.DB,
+      'meta',
+      'outbound_service_messages',
+      utcMonth()
+    );
+    return total >= USAGE_LIMITS.metaFreeServiceMessagesPerMonth;
+  } catch {
+    // Si falla la medición, preferimos no bloquear el servicio.
+    return false;
+  }
+}
+
+async function announceWhatsappQuotaOnce(
+  env: WorkerEnv,
+  tenantId: string
+): Promise<void> {
+  try {
+    const firstTime = await markUsageStateOnce(
+      env.DB,
+      'meta',
+      `quota_notified:${tenantId}`,
+      utcMonth()
+    );
+    if (!firstTime) return;
+    await createNotification(env.DB, {
+      tenantId,
+      title: 'Límite de respuestas WhatsApp alcanzado',
+      body: 'Llegamos a ~1.000 respuestas de servicio este mes. El bot sigue respondiendo en el panel; por WhatsApp se pausa hasta el próximo mes para evitar cargos.',
+      category: 'alert',
+      targetTab: 'assistant',
+    });
+  } catch {
+    // Aviso best-effort.
+  }
+}
+
 async function processWhatsappWebhookEvent(
   env: WorkerEnv,
   rawBody: string,
@@ -2694,8 +2819,16 @@ async function processWhatsappWebhookEvent(
       ]);
     }
 
-    const canReply = hasPlanCapability(tenant.planTier, 'bot_chat');
-    if (canReply && isBusinessQuestion(transcript)) {
+    const planAllowsReply = hasPlanCapability(tenant.planTier, 'bot_chat');
+    const quotaReached = planAllowsReply
+      ? await isWhatsappOutboundQuotaReached(env)
+      : false;
+    if (quotaReached) {
+      await announceWhatsappQuotaOnce(env, tenant.id);
+    }
+    const canReply = planAllowsReply && !quotaReached;
+    const isQuestion = isBusinessQuestion(transcript);
+    if (canReply && isQuestion) {
       const snapshot = await buildTenantAssistantSnapshot(env.DB, tenant);
       const history = await listBotMessages(env.DB, tenant.id, 8);
       const { reply, engine } = await generateBusinessAssistantReply({
@@ -2739,7 +2872,7 @@ async function processWhatsappWebhookEvent(
       if (replySent) {
         await recordWhatsappOutbound(env.DB).catch(() => undefined);
       }
-    } else {
+    } else if (!isQuestion) {
       const tenantVoiceConfig = await getKioscoVoiceConfig(env.DB, tenant.id);
       const { items: drafts, engine } = await parseSalesWithGroqOrLocal(
         transcript,

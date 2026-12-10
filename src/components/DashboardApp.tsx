@@ -112,6 +112,7 @@ import {
   getPlanDefinition,
   hasPlanCapability,
   normalizeBillingCycle,
+  normalizePlanTier,
 } from '../lib/plans';
 import {
   detectNewNotifications,
@@ -300,7 +301,11 @@ export function DashboardApp({
   useEffect(() => {
     if (
       session.profile.role !== 'owner' &&
-      (activeTab === 'users' || activeTab === 'arca' || activeTab === 'referrals')
+      (activeTab === 'users' ||
+        activeTab === 'arca' ||
+        activeTab === 'referrals' ||
+        activeTab === 'plans' ||
+        activeTab === 'subscription')
     ) {
       setActiveTab('overview');
     }
@@ -2161,6 +2166,7 @@ export function DashboardApp({
   }
 
   const isOwner = session.profile.role === 'owner';
+  const tenantIsBasePlan = normalizePlanTier(session.tenant.planTier) === 'base';
 
   const navItems: Array<{
     id: DashboardTab;
@@ -2261,27 +2267,27 @@ export function DashboardApp({
             iconTone: 'sidebar-icon-tone-1',
             icon: Gift,
           },
+          {
+            id: 'plans' as const,
+            group: 'administracion' as const,
+            label: 'Planes y Tiers',
+            shortLabel: 'Planes',
+            pageTitle: 'Planes y Tiers',
+            badgeText: getPlanDefinition(session.tenant.planTier).shortName,
+            iconTone: 'sidebar-icon-tone-5',
+            icon: Layers,
+          },
+          {
+            id: 'subscription' as const,
+            group: 'administracion' as const,
+            label: 'Suscripción y Respaldo',
+            shortLabel: 'Plan',
+            pageTitle: 'Suscripción y Respaldo',
+            iconTone: 'sidebar-icon-tone-2',
+            icon: CreditCard,
+          },
         ]
       : []),
-    {
-      id: 'plans',
-      group: 'administracion',
-      label: 'Planes y Tiers',
-      shortLabel: 'Planes',
-      pageTitle: 'Planes y Tiers',
-      badgeText: getPlanDefinition(session.tenant.planTier).shortName,
-      iconTone: 'sidebar-icon-tone-5',
-      icon: Layers,
-    },
-    {
-      id: 'subscription',
-      group: 'administracion',
-      label: 'Suscripción y Respaldo',
-      shortLabel: 'Plan',
-      pageTitle: 'Suscripción y Respaldo',
-      iconTone: 'sidebar-icon-tone-2',
-      icon: CreditCard,
-    },
     {
       id: 'settings',
       group: 'administracion',
@@ -3270,6 +3276,7 @@ export function DashboardApp({
               <BotAssistantPanel
                 planTier={session.tenant.planTier}
                 token={session.token}
+                role={session.profile.role}
                 onGoToPlans={() => setActiveTab('plans')}
               />
             </motion.div>
@@ -3777,7 +3784,7 @@ export function DashboardApp({
           )}
 
           {/* TAB: PLANS & TIERS */}
-          {activeTab === 'plans' && (
+          {activeTab === 'plans' && isOwner && (
             <motion.div
               key="tab-plans"
               initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
@@ -3796,7 +3803,7 @@ export function DashboardApp({
           )}
 
           {/* TAB: SUBSCRIPTION & FULL EXCEL BACKUP */}
-          {activeTab === 'subscription' && (
+          {activeTab === 'subscription' && isOwner && (
             <motion.div
               key="tab-subscription"
               initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
@@ -3883,11 +3890,21 @@ export function DashboardApp({
                       variant="primary"
                       size="md"
                       disabled={subUpdating}
-                      onClick={() => handleSubscriptionChange()}
+                      onClick={() => {
+                        if (tenantIsBasePlan) {
+                          void handleSubscriptionChange();
+                        } else {
+                          setActiveTab('plans');
+                        }
+                      }}
                     >
                       <PlayCircle className="h-4 w-4" />
                       <span>
-                        {subUpdating ? 'Reactivando...' : 'Renovar servicio y reactivar caja'}
+                        {subUpdating
+                          ? 'Reactivando...'
+                          : tenantIsBasePlan
+                          ? 'Reactivar Plan Base'
+                          : 'Renovar plan y avisar pago'}
                       </span>
                     </Button>
                   )}
@@ -3972,7 +3989,9 @@ export function DashboardApp({
                         Renovación de cuenta
                       </h3>
                       <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                        Tu cuenta no se borra. Apenas renueves el plan, recuperás la carga por voz y WhatsApp en el acto.
+                        Tu cuenta no se borra. Para volver a operar, transferí el
+                        monto del plan y avisá el pago; al validarlo recuperás la
+                        carga por voz y WhatsApp.
                       </p>
                     </div>
 
@@ -3987,11 +4006,21 @@ export function DashboardApp({
                           size="md"
                           fullWidth
                           disabled={subUpdating}
-                          onClick={() => handleSubscriptionChange()}
+                          onClick={() => {
+                            if (tenantIsBasePlan) {
+                              void handleSubscriptionChange();
+                            } else {
+                              setActiveTab('plans');
+                            }
+                          }}
                         >
                           <PlayCircle className="h-4 w-4" />
                           <span>
-                            {subUpdating ? 'Reactivando...' : 'Renovar y reactivar ahora'}
+                            {subUpdating
+                              ? 'Reactivando...'
+                              : tenantIsBasePlan
+                              ? 'Reactivar Plan Base'
+                              : 'Renovar plan y avisar pago'}
                           </span>
                         </Button>
                       )}

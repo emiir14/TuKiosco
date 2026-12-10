@@ -70,7 +70,7 @@ export { DEMO_OPERATOR_ID, DEMO_OWNER_ID, DEMO_TENANT_ID, TEST_USER_ID, type Sto
 
 export type PasswordHashFn = (password: string) => Promise<string>;
 
-const SCHEMA_STATEMENTS = [
+const BASE_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -240,6 +240,12 @@ const SCHEMA_STATEMENTS = [
     locked_until TEXT,
     updated_at TEXT NOT NULL
   )`,
+];
+
+// Tablas propias de los módulos Stock y Bot. Se mantienen en una lista
+// separada para que el bootstrap pueda crearlas explícitamente en bases que
+// ya existían antes de estos módulos.
+const STOCK_BOT_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS stock_items (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -281,6 +287,11 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_bot_messages_tenant_created ON bot_messages (tenant_id, created_at ASC)`,
+];
+
+const SCHEMA_STATEMENTS = [
+  ...BASE_SCHEMA_STATEMENTS,
+  ...STOCK_BOT_SCHEMA_STATEMENTS,
 ];
 
 // Bump tenants.data_version on every dashboard-visible mutation so the
@@ -387,7 +398,7 @@ async function ensureDbReady(db: D1Database): Promise<void> {
 
   // Ensure newer tables & triggers exist on pre-existing D1/SQLite files.
   await db.batch([
-    ...SCHEMA_STATEMENTS.slice(-8).map((sql) => db.prepare(sql)),
+    ...STOCK_BOT_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)),
     ...SYNC_TRIGGER_STATEMENTS.map((sql) => db.prepare(sql)),
   ]);
 

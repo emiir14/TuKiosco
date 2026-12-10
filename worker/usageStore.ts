@@ -192,6 +192,35 @@ export async function getWhatsappMonthStats(
   };
 }
 
+/**
+ * Marca un estado de uso una sola vez por valor (por ejemplo, un aviso por
+ * mes). Devuelve true si fue la primera vez en este período.
+ */
+export async function markUsageStateOnce(
+  db: D1Database,
+  provider: string,
+  metric: string,
+  value: string
+): Promise<boolean> {
+  await ensureUsageSchema(db);
+  const existing = await db
+    .prepare('SELECT value FROM usage_state WHERE provider = ? AND metric = ?')
+    .bind(provider, metric)
+    .first<{ value: string }>();
+  if (existing?.value === value) return false;
+  await db
+    .prepare(
+      `INSERT INTO usage_state (provider, metric, value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(provider, metric) DO UPDATE SET
+         value = excluded.value,
+         updated_at = excluded.updated_at`
+    )
+    .bind(provider, metric, value, new Date().toISOString())
+    .run();
+  return true;
+}
+
 export async function getProviderCredential(
   db: D1Database,
   provider: string

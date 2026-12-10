@@ -57,20 +57,34 @@ export const PlansModule: React.FC<PlansModuleProps> = ({
 
   const handleSelect = async (tier: PlanTier, cycle: BillingCycle) => {
     setTransferPlanTier(tier);
-    if ((tier === activeTier && cycle === activeCycle) || updatingTier) return;
     setErrorMsg(null);
     setFeedback(null);
-    setUpdatingTier(tier);
-    try {
-      await onChangePlan(tier, cycle);
+
+    // Los planes pagos no se activan solos: se eligen y se abona por
+    // transferencia. El operador activa el plan al validar el pago.
+    if (tier !== 'base') {
       const next = getPlanDefinition(tier);
       const nextCycleOpt = getBillingCycleOption(cycle);
       const nextPricing = calculatePlanPricing(next.priceArs, cycle);
       setFeedback(
-        nextPricing.months > 1
-          ? `Plan actualizado a ${next.name} (${nextCycleOpt.label} · ${formatPlanPriceArs(nextPricing.effectiveMonthlyArs)}/mes · Total ${formatPlanPriceArs(nextPricing.totalArs)}).`
-          : `Plan actualizado a ${next.name} (${formatPlanPriceArs(nextPricing.effectiveMonthlyArs)}/mes).`
+        `Para activar ${next.name} (${nextCycleOpt.shortLabel} · ${formatPlanPriceArs(nextPricing.totalArs)}) transferí el monto y avisá el pago. Se habilita cuando validamos la transferencia.`
       );
+      document
+        .getElementById('bank-transfer-section')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+
+    // Volver al Plan Base es una baja inmediata y gratuita.
+    if (activeTier === 'base') {
+      setFeedback('Ya estás en el Plan Base.');
+      return;
+    }
+    if (updatingTier) return;
+    setUpdatingTier(tier);
+    try {
+      await onChangePlan('base', 'monthly');
+      setFeedback('Plan actualizado al Plan Base. Podés reactivar un plan pago cuando quieras.');
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'No pudimos cambiar el plan en este momento.'
@@ -194,6 +208,7 @@ export const PlansModule: React.FC<PlansModuleProps> = ({
         {PLAN_CATALOG.map((plan) => {
           const isCurrentTier = plan.id === activeTier;
           const isExactActive = isCurrentTier && selectedCycle === activeCycle;
+          const isBaseCurrent = plan.id === 'base' && activeTier === 'base';
           const isLoading = updatingTier === plan.id;
           const pricing = calculatePlanPricing(plan.priceArs, selectedCycle);
           const cycleOpt = getBillingCycleOption(selectedCycle);
@@ -301,25 +316,31 @@ export const PlansModule: React.FC<PlansModuleProps> = ({
               <div className="mt-6 pt-3">
                 <button
                   type="button"
-                  disabled={isExactActive || role !== 'owner' || updatingTier !== null}
+                  disabled={isExactActive || isBaseCurrent || role !== 'owner' || updatingTier !== null}
                   onClick={() => handleSelect(plan.id, selectedCycle)}
                   className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    isExactActive
+                    isExactActive || isBaseCurrent
                       ? 'cursor-default border border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
                       : role !== 'owner'
                       ? 'cursor-not-allowed border border-slate-200 bg-slate-100 text-slate-400 dark:border-slate-800 dark:bg-slate-800 dark:text-slate-500'
+                      : plan.id === 'base'
+                      ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                       : 'bg-slate-900 text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500'
                   }`}
                 >
                   {isLoading
                     ? 'Actualizando...'
+                    : isBaseCurrent
+                    ? 'Plan Base actual'
                     : isExactActive
                     ? 'Plan y período actual'
                     : role !== 'owner'
                     ? 'Solo disponible para dueño'
+                    : plan.id === 'base'
+                    ? 'Volver al Plan Base'
                     : isCurrentTier
-                    ? `Pasar a ${cycleOpt.shortLabel}`
-                    : `Cambiar a ${plan.shortName}`}
+                    ? `Transferir para renovar (${cycleOpt.shortLabel})`
+                    : `Elegir y transferir ${plan.shortName}`}
                 </button>
               </div>
             </div>
@@ -328,14 +349,14 @@ export const PlansModule: React.FC<PlansModuleProps> = ({
       </div>
 
       {/* Datos bancarios y Alias para pagar el plan elegido */}
-      <section className="space-y-3">
+      <section id="bank-transfer-section" className="space-y-3 scroll-mt-20">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
               Datos para abonar por transferencia
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Elegí qué plan querés calcular para ver el monto exacto y el Alias/CBU.
+              Elegí el plan, transferí el monto y avisá el pago. El plan se activa cuando validamos la transferencia.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">

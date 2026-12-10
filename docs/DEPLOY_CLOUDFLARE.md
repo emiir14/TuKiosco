@@ -266,6 +266,20 @@ Groq y Meta se miden localmente en D1 (`usage_daily`, `whatsapp_senders`) porque
 no exponen un endpoint simple de consumo free. La medición suma una escritura
 por llamada exitosa, muy por debajo de las 100.000 escrituras diarias.
 
+Cuando el total mensual de mensajes de servicio salientes de Meta llega a
+**1.000**, el worker deja de enviar respuestas por WhatsApp automáticamente
+(el bot sigue respondiendo dentro del panel) y crea un aviso para el dueño. El
+contador se reinicia solo el primer día del mes UTC.
+
+### Activación de planes pagos
+
+Los planes pagos **no se auto-activan**. El dueño elige el plan en
+**Planes y Tiers**, transfiere el monto y usa **Avisar pago**. El aviso crea un
+ticket y una notificación. Después de validar la transferencia, el operador
+activa el plan desde el bloque **Activar plan tras validar el pago** del panel
+`/consumos` indicando el email del dueño. Sin esa validación, el plan sigue en
+Base y los módulos pagos responden `402 PAYMENT_REQUIRED`.
+
 ### Cantidades fraccionarias
 
 `quantity` es `REAL` en D1. El parser acepta:
